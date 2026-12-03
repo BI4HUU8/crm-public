@@ -69,6 +69,7 @@ async function logActivity(env, { type, subject, notes, contact_id, deal_id }) {
 async function handleOrder(request, env) {
   const body = await request.json().catch(() => null);
   if (!body) return json({ error: "Invalid JSON" }, 400, request);
+  if (body.website) return json({ error: "Invalid request" }, 400, request);
 
   const name = str(body.name, 120);
   const email = str(body.email, 200);
@@ -76,16 +77,36 @@ async function handleOrder(request, env) {
   if (!email || !EMAIL_RE.test(email)) return json({ error: "Некоректний email" }, 400, request);
 
   const phone = str(body.phone, 40);
-  const product = str(body.product, 200) || "Замовлення";
-  const qty = Math.max(1, Math.min(999, Number(body.quantity) || 1));
-  const amount = Math.max(0, Number(body.amount) || 0);
   const notes = str(body.notes, 2000);
   const source = str(body.source, 300);
 
-  const title = qty > 1 ? product + " × " + qty : product;
+  let items = [];
+  if (Array.isArray(body.items) && body.items.length) {
+    items = body.items.map((item) => ({
+      slug: str(item.slug, 300),
+      name: str(item.name || item.slug, 300) || "Товар",
+      quantity: Math.max(1, Math.min(999, Number(item.quantity) || 1)),
+      unitPriceMinor: Math.max(0, Number(item.unitPriceMinor) || 0),
+    }));
+  } else {
+    const product = str(body.product, 200) || "Замовлення";
+    const qty = Math.max(1, Math.min(999, Number(body.quantity) || 1));
+    const amount = Math.max(0, Number(body.amount) || 0);
+    items = [{
+      slug: null,
+      name: product,
+      quantity: qty,
+      unitPriceMinor: qty ? Math.round(amount * 100 / qty) : 0,
+    }];
+  }
+
+  const amountMinor = items.reduce((sum, item) =>
+    sum + item.quantity * item.unitPriceMinor, 0);
+  const title = items.length === 1
+    ? items[0].name
+    : "Web order (" + items.length + " items)";
   const dealNotes = [
     notes,
-    qty > 1 ? "Кількість: " + qty : null,
     source ? "Джерело: " + source : null,
   ]
     .filter(Boolean)
@@ -98,8 +119,18 @@ async function handleOrder(request, env) {
       "INSERT INTO deals (title, contact_id, amount, currency, stage, notes) " +
       "VALUES (?, ?, ?, ?, ?, ?) RETURNING *"
     )
-    .bind(title, contact.id, amount, "UAH", "new", dealNotes || null)
+    .bind(title, contact.id, amountMinor / 100, "UAH", "new", dealNotes || null)
     .first();
+
+  for (const item of items) {
+    await env.DB
+      .prepare(
+        "INSERT INTO deal_items (deal_id, slug, name, quantity, unit_price_minor) " +
+        "VALUES (?, ?, ?, ?, ?)"
+      )
+      .bind(deal.id, item.slug, item.name, item.quantity, item.unitPriceMinor)
+      .run();
+  }
 
   await logActivity(env, {
     type: "task",
@@ -109,7 +140,7 @@ async function handleOrder(request, env) {
     deal_id: deal.id,
   });
 
-  return json({ ok: true, deal_id: deal.id }, 201, request);
+  return json({ ok: true, deal_id: deal.id, contact_id: contact.id, items }, 201, request);
 }
 
 /* ---------- POST /api/public/contact ---------- */
