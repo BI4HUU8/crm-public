@@ -1,12 +1,21 @@
-import ORDER_HTML from "./order.html";
-
 /* ============================================================
-   crm-public — публічна форма замовлення для CRM
+   crm-public — публічний API замовлень для CRM
    Пише в ту саму D1 (crm-db) через binding DB.
    Відкрито ЛИШЕ два POST-ендпоінти. Жодного читання.
    ============================================================ */
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const MAX_ITEMS = 50;
+
+/* "https://be4huu.workers.dev/Назватовару" → "Назватовару" */
+function slugTitle(fullSlug) {
+  if (!fullSlug) return null;
+  let path = fullSlug;
+  try { path = new URL(fullSlug).pathname; } catch (e) { /* не URL — беремо як є */ }
+  const last = path.split("/").filter(Boolean).pop();
+  if (!last) return null;
+  try { return decodeURIComponent(last).slice(0, 300); } catch (e) { return last.slice(0, 300); }
+}
 
 function cors(request) {
   const origin = request.headers.get("Origin") || "*";
@@ -74,39 +83,45 @@ async function handleOrder(request, env) {
   const name = str(body.name, 120);
   const email = str(body.email, 200);
   if (!name) return json({ error: "Вкажіть ім'я" }, 400, request);
-  if (!email || !EMAIL_RE.test(email)) return json({ error: "Некоректний email" }, 400, request);
-
   const phone = str(body.phone, 40);
-  const notes = str(body.notes, 2000);
-  const source = str(body.source, 300);
-
-  let items = [];
-  if (Array.isArray(body.items) && body.items.length) {
-    items = body.items.map((item) => ({
-      slug: str(item.slug, 300),
-      name: str(item.name || item.slug, 300) || "Товар",
-      quantity: Math.max(1, Math.min(999, Number(item.quantity) || 1)),
-      unitPriceMinor: Math.max(0, Number(item.unitPriceMinor) || 0),
-    }));
-  } else {
-    const product = str(body.product, 200) || "Замовлення";
-    const qty = Math.max(1, Math.min(999, Number(body.quantity) || 1));
-    const amount = Math.max(0, Number(body.amount) || 0);
-    items = [{
-      slug: null,
-      name: product,
-      quantity: qty,
-      unitPriceMinor: qty ? Math.round(amount * 100 / qty) : 0,
-    }];
+  const messenger = str(body.messenger, 40);
+  const messengerContact = str(body.messengerContact, 120);
+  /* Email необов'язковий: достатньо телефону, email або контакту в месенджері. */
+  if (email && !EMAIL_RE.test(email)) return json({ error: "Некоректний email" }, 400, request);
+  if (!email && !phone && !messengerContact) {
+    return json({ error: "Вкажіть телефон, email або месенджер" }, 400, request);
   }
 
-  const amountMinor = items.reduce((sum, item) =>
-    sum + item.quantity * item.unitPriceMinor, 0);
+  const messengerNote = messengerContact
+    ? "Зв'язок: " + (messenger ? messenger + " " : "") + "(" + messengerContact + ")"
+    : null;
+  const notes = str(body.notes, 2000) || messengerNote;
+  const source = str(body.source, 300);
+
+  /* items: [{ crmId, quantity, fullSlug }] — ціну й назву бере CRM за crmId */
+  if (!Array.isArray(body.items) || !body.items.length) {
+    return json({ error: "Кошик порожній" }, 400, request);
+  }
+  if (body.items.length > MAX_ITEMS) {
+    return json({ error: "Забагато позицій" }, 400, request);
+  }
+  const items = [];
+  for (const item of body.items) {
+    const crmId = str(item && item.crmId, 100);
+    if (!crmId) return json({ error: "Позиція без crmId" }, 400, request);
+    items.push({
+      crmId,
+      quantity: Math.max(1, Math.min(999, Math.floor(Number(item.quantity)) || 1)),
+      fullSlug: str(item.fullSlug, 500),
+    });
+  }
+
   const title = items.length === 1
-    ? items[0].name
+    ? slugTitle(items[0].fullSlug) || "Товар #" + items[0].crmId
     : "Web order (" + items.length + " items)";
   const dealNotes = [
     notes,
+    notes !== messengerNote ? messengerNote : null,
     source ? "Джерело: " + source : null,
   ]
     .filter(Boolean)
@@ -119,18 +134,18 @@ async function handleOrder(request, env) {
       "INSERT INTO deals (title, contact_id, amount, currency, stage, notes) " +
       "VALUES (?, ?, ?, ?, ?, ?) RETURNING *"
     )
-    .bind(title, contact.id, amountMinor / 100, "UAH", "new", dealNotes || null)
+    .bind(title, contact.id, 0, "UAH", "new", dealNotes || null)
     .first();
 
-  for (const item of items) {
-    await env.DB
+  /* Сума угоди = 0: ціни знає CRM, вона перерахує amount за crm_id. */
+  await env.DB.batch(items.map((item) =>
+    env.DB
       .prepare(
-        "INSERT INTO deal_items (deal_id, slug, name, quantity, unit_price_minor) " +
-        "VALUES (?, ?, ?, ?, ?)"
+        "INSERT INTO deal_items (deal_id, crm_id, full_slug, quantity) " +
+        "VALUES (?, ?, ?, ?)"
       )
-      .bind(deal.id, item.slug, item.name, item.quantity, item.unitPriceMinor)
-      .run();
-  }
+      .bind(deal.id, item.crmId, item.fullSlug, item.quantity)
+  ));
 
   await logActivity(env, {
     type: "task",
@@ -152,19 +167,27 @@ async function handleContact(request, env) {
   const email = str(body.email, 200);
   const message = str(body.message, 4000);
   if (!name) return json({ error: "Вкажіть ім'я" }, 400, request);
-  if (!email || !EMAIL_RE.test(email)) return json({ error: "Некоректний email" }, 400, request);
+  if (email && !EMAIL_RE.test(email)) return json({ error: "Некоректний email" }, 400, request);
   if (!message) return json({ error: "Введіть повідомлення" }, 400, request);
 
   const phone = str(body.phone, 40);
+  const messenger = str(body.messenger, 40);
+  const messengerContact = str(body.messengerContact, 120);
+  if (!email && !phone && !messengerContact) {
+    return json({ error: "Вкажіть телефон, email або месенджер" }, 400, request);
+  }
+  const messengerNote = messengerContact
+    ? "\nЗв'язок: " + (messenger ? messenger + " " : "") + "(" + messengerContact + ")"
+    : "";
   const subject = str(body.subject, 200) || "Повідомлення з сайту";
   const source = str(body.source, 300);
 
-  const contact = await createContact(env, { name, email, phone, notes: message });
+  const contact = await createContact(env, { name, email, phone, notes: message + messengerNote });
 
   await logActivity(env, {
     type: "note",
     subject,
-    notes: message + (source ? "\nДжерело: " + source : ""),
+    notes: message + messengerNote + (source ? "\nДжерело: " + source : ""),
     contact_id: contact.id,
     deal_id: null,
   });
@@ -188,16 +211,7 @@ export default {
       if (url.pathname === "/api/public/contact" && request.method === "POST") {
         return await handleContact(request, env);
       }
-      if (url.pathname.startsWith("/api/")) {
-        return json({ error: "Not found" }, 404, request);
-      }
-
-      return new Response(ORDER_HTML, {
-        headers: {
-          "content-type": "text/html; charset=utf-8",
-          "cache-control": "no-store",
-        },
-      });
+      return json({ error: "Not found" }, 404, request);
     } catch (err) {
       return json({ error: String(err.message || err) }, 500, request);
     }

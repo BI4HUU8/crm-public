@@ -8,11 +8,5 @@ binding = "DB"
 database_name = "crm-db"
 database_id = "f02c1666-e031-4c03-9601-939560f3cc84"
 
-# order.html імпортується як текстовий модуль
-[[rules]]
-type = "Text"
-globs = ["**/*.html"]
-fallthrough = true
-
 [observability]
 enabled = true
