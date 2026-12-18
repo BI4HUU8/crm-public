@@ -84,21 +84,32 @@ async function handleOrder(request, env) {
   const email = str(body.email, 200);
   if (!name) return json({ error: "Вкажіть ім'я" }, 400, request);
   const phone = str(body.phone, 40);
+  if (!phone || phone.replace(/\D/g, "").length < 10) {
+    return json({ error: "Вкажіть коректний телефон" }, 400, request);
+  }
   const messenger = str(body.messenger, 40);
   const messengerContact = str(body.messengerContact, 120);
-  /* Email необов'язковий: достатньо телефону, email або контакту в месенджері. */
   if (email && !EMAIL_RE.test(email)) return json({ error: "Некоректний email" }, 400, request);
-  if (!email && !phone && !messengerContact) {
-    return json({ error: "Вкажіть телефон, email або месенджер" }, 400, request);
-  }
 
   const messengerNote = messengerContact
     ? "Зв'язок: " + (messenger ? messenger + " " : "") + "(" + messengerContact + ")"
     : null;
-  const notes = str(body.notes, 2000) || messengerNote;
-  const source = str(body.source, 300);
 
-  /* items: [{ crmId, quantity, fullSlug }] — ціну й назву бере CRM за crmId */
+  /* delivery / payment — лише якщо увімкнені окремі поля; інакше все в notes */
+  const d = body.delivery && typeof body.delivery === "object" ? body.delivery : null;
+  const pay = body.payment && typeof body.payment === "object" ? body.payment : null;
+  const deliveryNote = d
+    ? "Доставка: " + [d.method, d.city, d.branch && "Відділення: " + d.branch, d.address]
+        .map((v) => str(v, 200)).filter(Boolean).join(", ")
+    : null;
+  const paymentNote = pay && str(pay.method, 200) ? "Оплата: " + str(pay.method, 200) : null;
+
+  const clientNotes = str(body.notes, 2000);
+  const notes = clientNotes || [messengerNote, deliveryNote, paymentNote].filter(Boolean).join("\n") || null;
+  const source = str(body.source, 300);
+  const orderRef = str(body.orderId, 80);
+
+  /* items: ціни з браузера НЕ довіряємо — amount = 0, ціну перераховує CRM за crm_id */
   if (!Array.isArray(body.items) || !body.items.length) {
     return json({ error: "Кошик порожній" }, 400, request);
   }
@@ -107,21 +118,24 @@ async function handleOrder(request, env) {
   }
   const items = [];
   for (const item of body.items) {
-    const crmId = str(item && item.crmId, 100);
-    if (!crmId) return json({ error: "Позиція без crmId" }, 400, request);
+    if (!item || typeof item !== "object") return json({ error: "Некоректна позиція" }, 400, request);
+    /* crmId може бути порожнім — тоді падаємо на sku / id товару */
+    const crmId = str(item.crmId, 100) || str(item.sku, 100) || str(item.id, 100);
+    if (!crmId) return json({ error: "Позиція без ідентифікатора" }, 400, request);
     items.push({
       crmId,
       quantity: Math.max(1, Math.min(999, Math.floor(Number(item.quantity)) || 1)),
-      fullSlug: str(item.fullSlug, 500),
+      fullSlug: str(item.fullSlug, 500) || str(item.url, 500) || str(item.slug, 500),
+      title: str(item.title, 300),
     });
   }
 
   const title = items.length === 1
-    ? slugTitle(items[0].fullSlug) || "Товар #" + items[0].crmId
+    ? items[0].title || slugTitle(items[0].fullSlug) || "Товар #" + items[0].crmId
     : "Web order (" + items.length + " items)";
   const dealNotes = [
     notes,
-    notes !== messengerNote ? messengerNote : null,
+    orderRef ? "Замовлення сайту: " + orderRef : null,
     source ? "Джерело: " + source : null,
   ]
     .filter(Boolean)
@@ -155,7 +169,12 @@ async function handleOrder(request, env) {
     deal_id: deal.id,
   });
 
-  return json({ ok: true, deal_id: deal.id, contact_id: contact.id, items }, 201, request);
+  const outItems = items.map(({ title: _t, ...rest }) => rest);
+  return json(
+    { ok: true, orderNumber: String(deal.id), deal_id: deal.id, contact_id: contact.id, items: outItems },
+    201,
+    request
+  );
 }
 
 /* ---------- POST /api/public/contact ---------- */

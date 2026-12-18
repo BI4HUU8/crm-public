@@ -39,8 +39,8 @@ crm-public.be4huu.workers.dev   → без Access (2 POST-ендпоінти)
 
 Необов'язково: `notes`, `source`. Ціну клієнт не передає: угода створюється з `amount = 0`, назву й ціну CRM підтягує за `crm_id`.
 
-Відповідь `201`: `{"ok":true,"deal_id":N,"contact_id":N,"items":[...]}`.
-Помилки `400`: порожній `items`, більше 50 позицій, позиція без `crmId`, немає імені, жодного контакту (phone / email / messengerContact), некоректний email. `email`, `phone`, `messenger`, `messengerContact` — необов'язкові, але потрібен хоча б один спосіб зв'язку.
+Відповідь `201`: `{"ok":true,"orderNumber":"N","deal_id":N,"contact_id":N,"items":[...]}`.
+Помилки `400`: порожній `items`, більше 50 позицій, позиція без ідентифікатора (`crmId`, інакше `sku`, інакше `id`), немає імені, `phone` коротший за 10 цифр, некоректний email. `email`, `messenger`, `messengerContact`, `delivery`, `payment`, `orderId` — необов'язкові; якщо `notes` порожні, їх збирає воркер із `delivery`/`payment`. Ціни з браузера ігноруються.
 
 Потрібні колонки в `deal_items`:
 
