@@ -15,7 +15,7 @@ crm-public.be4huu.workers.dev   → без Access (2 POST-ендпоінти)
 
 | Метод | Шлях | Дія |
 |---|---|---|
-| `POST` | `/api/public/order` | contact + deal + activity |
+| `POST` | `/api/public/order` | contact + deal + позиції + списання складу + Telegram |
 | `POST` | `/api/public/contact` | contact + activity |
 
 Жодного `GET` до даних, жодного `bootstrap`, жодного `PUT`/`DELETE`. Навіть знаючи домен, сторонній може лише додати заявку — не прочитати базу.
@@ -37,24 +37,25 @@ crm-public.be4huu.workers.dev   → без Access (2 POST-ендпоінти)
 }
 ```
 
-Необов'язково: `notes`, `source`. Ціну клієнт не передає: угода створюється з `amount = 0`, назву й ціну CRM підтягує за `crm_id`.
+Необов'язково: `notes`, `source`, `email`, `messenger`, `messengerContact`, `delivery`, `payment`, `orderId`.
 
-Відповідь `201`: `{"ok":true,"orderNumber":"N","deal_id":N,"contact_id":N,"items":[...]}`.
-Помилки `400`: порожній `items`, більше 50 позицій, позиція без ідентифікатора (`crmId`, інакше `sku`, інакше `id`), немає імені, `phone` коротший за 10 цифр, некоректний email. `email`, `messenger`, `messengerContact`, `delivery`, `payment`, `orderId` — необов'язкові; якщо `notes` порожні, їх збирає воркер із `delivery`/`payment`. Ціни з браузера ігноруються.
+Замовлення обробляються так само, як `POST /api/orders` у CRM:
+- `crmId` (або `sku`/`id`) = **SKU/slug товару у «Складі» CRM**. Ціна й назва беруться з каталогу; ціна з браузера —
+  лише якщо в CRM вимкнено «Ціни з каталогу складу» і товару немає в каталозі.
+- Залишки списуються. Не вистачає товару → `409` `{"error":"Недостатньо товару на складі: …","out_of_stock":[{"crmId","available"}]}`.
+- Той самий телефон у будь-якому форматі → той самий контакт. Той самий `orderId` → `200 {"duplicate":true,…}`, без дубля.
+- `payment.method` → `deals.payment_method`; сповіщення в Telegram з налаштувань CRM.
+- Ліміт: 5 POST за 60 с з однієї IP → `429`.
 
-Потрібні колонки в `deal_items`:
+Відповідь `201`: `{"ok":true,"orderNumber":"N","deal_id":N,"contact_id":N,"amountMinor":N,"items":[...]}`.
+Помилки `400`: порожній `items`, більше 50 позицій, позиція без ідентифікатора, немає імені, `phone` коротший за 10 цифр, некоректний email.
 
-```sql
-ALTER TABLE deal_items ADD COLUMN crm_id TEXT;
-ALTER TABLE deal_items ADD COLUMN full_slug TEXT;
-```
-
-(`name` і `unit_price_minor` воркер більше не пише: вони мають бути nullable або мати DEFAULT.)
+Колонки `deal_items.crm_id` і `full_slug` CRM створює сама (міграція в `crm/schema.js`) — **спершу задеплойте `crm`**.
 
 ## Файли
 
 - `worker.js` — роутер, валідація, INSERT-и в D1
-- `wrangler.toml` — binding `DB` → `crm-db`
+- `wrangler.toml` — binding `DB` → `crm-db`, ліміт запитів `ORDER_LIMIT`
 
 ## Деплой
 
