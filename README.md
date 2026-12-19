@@ -49,6 +49,9 @@ crm-public.be4huu.workers.dev   → без Access (2 POST-ендпоінти: з
 - Той самий телефон у будь-якому форматі → той самий контакт. Той самий `orderId` → `200 {"duplicate":true,…}`, без дубля.
 - `payment.method` → `deals.payment_method`; сповіщення в Telegram з налаштувань CRM.
 - Ліміт: 5 POST за 60 с з однієї IP → `429`.
+- Існуючий контакт (за телефоном) не перезаписується: email і дані доставки заповнюються лише там, де були порожні; адреса замовлення лишається в нотатках угоди.
+- Honeypot `website` і Turnstile (`turnstileToken`, секрет `TURNSTILE_SECRET`) діють і на `/api/public/order`, і на `/api/public/contact`. Без секрету перевірка Turnstile вимкнена.
+- Після списання залишок ≤ мінімуму → окреме сповіщення в Telegram (як у CRM).
 
 Відповідь `201`: `{"ok":true,"orderNumber":"N","deal_id":N,"contact_id":N,"amountMinor":N,"items":[...]}`.
 Ціни лише в гривнях: позиція з `currency` ≠ `"UAH"` — ціна з браузера ігнорується (береться з каталогу). Кошик адмінки переводить USD у гривні за курсом сайту й шле `currency: "UAH"`, а ціну сайту — в `siteCurrency` / `sitePriceMinor`.
@@ -67,9 +70,11 @@ crm-public.be4huu.workers.dev   → без Access (2 POST-ендпоінти: з
 npm install -g wrangler
 wrangler login
 cd crm-public
-wrangler secret put TURNSTILE_SECRET   # один раз: секрет Turnstile (захист кошика від ботів)
-wrangler deploy
+wrangler secret put TURNSTILE_SECRET   # один раз: секрет Turnstile (захист кошика й контактної форми від ботів)
 ```
+
+Деплой — сам після пушу в `main` репозиторію BI4HUU8/crm-public (Workers Builds); вручну: `wrangler deploy`.
+Спершу деплойте `crm` (міграція бази), потім `crm-public`.
 
 Після деплою API: `https://crm-public.be4huu.workers.dev/api/public/...`
 

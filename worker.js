@@ -68,10 +68,12 @@ async function findOrCreateContact(env, { name, email, phone, notes, delivery })
     : null;
   const dv = delivery || {};
   if (found) {
+    // Публічна форма анонімна: чужий номер телефону не дає права міняти збережені дані клієнта.
+    // Заповнюємо лише порожні поля; адреса цього замовлення все одно лежить у нотатках угоди.
     return env.DB.prepare(
-      "UPDATE contacts SET email = COALESCE(?, email), " +
-      "delivery_city = COALESCE(?, delivery_city), delivery_warehouse = COALESCE(?, delivery_warehouse), " +
-      "delivery_recipient = COALESCE(delivery_recipient, ?), delivery_phone = COALESCE(delivery_phone, ?) " +
+      "UPDATE contacts SET email = COALESCE(NULLIF(email,''), ?), " +
+      "delivery_city = COALESCE(NULLIF(delivery_city,''), ?), delivery_warehouse = COALESCE(NULLIF(delivery_warehouse,''), ?), " +
+      "delivery_recipient = COALESCE(NULLIF(delivery_recipient,''), ?), delivery_phone = COALESCE(NULLIF(delivery_phone,''), ?) " +
       "WHERE id = ? RETURNING *"
     ).bind(email, dv.city || null, dv.branch || null, name, phone, found.id).first();
   }
@@ -127,7 +129,20 @@ function orderMessage({ deal, contact, items, notes }) {
   ].filter(Boolean).join("\n");
 }
 
-async function notifyTelegram(env, s, text) {
+/* Товари із залишком нижче мінімуму після списання — те саме сповіщення, що й у CRM (stock.js → notifyLowStock) */
+async function notifyLowStock(env, s, slugs) {
+  const list = [...new Set(slugs.filter(Boolean))];
+  if (!list.length) return;
+  const { results } = await env.DB.prepare(
+    "SELECT slug, name, stock, min_stock FROM products WHERE track = 1 AND stock <= min_stock AND slug IN (" +
+    list.map(() => "?").join(",") + ")"
+  ).bind(...list).all();
+  if (!results.length) return;
+  await notifyTelegram(env, s, "⚠️ <b>Закінчується товар</b>\n" +
+    results.map((p) => "• " + esc(p.name || p.slug) + " — залишок <b>" + p.stock + "</b> (мін. " + p.min_stock + ")").join("\n"), "stock");
+}
+
+async function notifyTelegram(env, s, text, kind = "order") {
   const token = String(s.tg_token || "").trim();
   const chats = String(s.tg_chat_id || "").split(/[\s,;]+/).filter(Boolean);
   let result = { ok: false, error: !token ? "Не задано токен бота" : "Не задано chat_id" };
@@ -151,7 +166,7 @@ async function notifyTelegram(env, s, text) {
   // Той самий журнал, що показує CRM у Налаштуваннях («Остання спроба»)
   await env.DB.prepare(
     "INSERT INTO settings (key, value) VALUES ('tg_last', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-  ).bind(JSON.stringify({ at: new Date().toISOString(), kind: "order", ok: result.ok, error: result.ok ? "" : result.error })).run().catch(() => {});
+  ).bind(JSON.stringify({ at: new Date().toISOString(), kind, ok: result.ok, error: result.ok ? "" : result.error })).run().catch(() => {});
 }
 
 const STOCK_ERROR = "Недостатньо товару на складі";
@@ -334,6 +349,7 @@ async function handleOrder(request, env, ctx) {
   }
 
   ctx.waitUntil(notifyTelegram(env, s, orderMessage({ deal, contact, items, notes: dealNotes })).catch(() => {}));
+  ctx.waitUntil(notifyLowStock(env, s, items.map((i) => i.slug)).catch(() => {}));
 
   const outItems = items.map((i) => ({
     crmId: i.crmId, quantity: i.quantity, fullSlug: i.fullSlug, name: i.name, unitPriceMinor: i.unitPriceMinor,
@@ -349,6 +365,11 @@ async function handleOrder(request, env, ctx) {
 async function handleContact(request, env) {
   const body = await request.json().catch(() => null);
   if (!body) return json({ error: "Invalid JSON" }, 400, request);
+  // Той самий захист, що й у замовленні: honeypot і Turnstile (без TURNSTILE_SECRET перевірка вимкнена)
+  if (body.website) return json({ error: "Invalid request" }, 400, request);
+  if (!(await turnstileOk(body.turnstileToken, request, env))) {
+    return json({ error: "Перевірка «я не робот» не пройдена, спробуйте ще раз" }, 403, request);
+  }
 
   const name = str(body.name, 120);
   const email = str(body.email, 200);
