@@ -8,7 +8,7 @@
 
 ```
 crm.be4huu.workers.dev          → Access (CRM, приватна)
-crm-public.be4huu.workers.dev   → без Access (2 POST-ендпоінти)
+crm-public.be4huu.workers.dev   → без Access (2 POST-ендпоінти: замовлення і зворотний зв'язок)
 ```
 
 ## Що відкрито
@@ -18,7 +18,10 @@ crm-public.be4huu.workers.dev   → без Access (2 POST-ендпоінти)
 | `POST` | `/api/public/order` | contact + deal + позиції + списання складу + Telegram |
 | `POST` | `/api/public/contact` | contact + activity |
 
-Жодного `GET` до даних, жодного `bootstrap`, жодного `PUT`/`DELETE`. Навіть знаючи домен, сторонній може лише додати заявку — не прочитати базу.
+Жодного `GET` до даних, жодного `bootstrap`, `PUT` чи `DELETE`: сторонній, навіть знаючи домен, може тільки додати заявку чи замовлення — не прочитати базу.
+
+Склад для адмінки сайту (назва, ціна, залишок) живе в самій CRM: `GET` / `POST /api/catalog` на `crm.be4huu.workers.dev`
+за Cloudflare Access. Адмінка відкривається там же (`/admin/`), тож окремого токена немає.
 
 ## Формат замовлення
 
@@ -48,6 +51,7 @@ crm-public.be4huu.workers.dev   → без Access (2 POST-ендпоінти)
 - Ліміт: 5 POST за 60 с з однієї IP → `429`.
 
 Відповідь `201`: `{"ok":true,"orderNumber":"N","deal_id":N,"contact_id":N,"amountMinor":N,"items":[...]}`.
+Ціни лише в гривнях: позиція з `currency` ≠ `"UAH"` — ціна з браузера ігнорується (береться з каталогу). Кошик адмінки переводить USD у гривні за курсом сайту й шле `currency: "UAH"`, а ціну сайту — в `siteCurrency` / `sitePriceMinor`.
 Помилки `400`: порожній `items`, більше 50 позицій, позиція без ідентифікатора, немає імені, `phone` коротший за 10 цифр, некоректний email.
 
 Колонки `deal_items.crm_id` і `full_slug` CRM створює сама (міграція в `crm/schema.js`) — **спершу задеплойте `crm`**.
@@ -63,6 +67,7 @@ crm-public.be4huu.workers.dev   → без Access (2 POST-ендпоінти)
 npm install -g wrangler
 wrangler login
 cd crm-public
+wrangler secret put TURNSTILE_SECRET   # один раз: секрет Turnstile (захист кошика від ботів)
 wrangler deploy
 ```
 
@@ -78,9 +83,11 @@ curl -i -X POST https://crm-public.be4huu.workers.dev/api/public/contact \
 
 Очікувано: `201` і `{"ok":true,"contact_id":N}`. Заявка з'явиться в CRM як контакт + активність.
 
+Локально: `wrangler dev` з локальною D1 (`wrangler d1 execute crm-db --local --file=../crm/schema.sql`).
+
 ## CORS
 
-`Access-Control-Allow-Origin` віддзеркалює `Origin` запиту, тому запити можна слати з будь-якого вашого сайту. Якщо хочете обмежити — замініть у `worker.js`:
+`Access-Control-Allow-Origin` віддзеркалює `Origin` запиту, тому запити можна слати з будь-якого вашого сайту. Дозволено `POST, OPTIONS` і `Content-Type`. Якщо хочете обмежити — замініть у `worker.js`:
 
 ```js
 const ALLOWED_ORIGINS = ["https://ваш-сайт.com", "https://www.ваш-сайт.com"];

@@ -1,7 +1,8 @@
 /* ============================================================
    crm-public — публічний API замовлень для CRM
    Пише в ту саму D1 (crm-db) через binding DB.
-   Відкрито ЛИШЕ два POST-ендпоінти. Жодного читання.
+   Відкрито лише два POST-ендпоінти для сайту: замовлення і зворотний зв'язок.
+   Склад для адмінки — у самій CRM (/api/catalog, за Cloudflare Access).
    ============================================================ */
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -155,11 +156,33 @@ async function notifyTelegram(env, s, text) {
 
 const STOCK_ERROR = "Недостатньо товару на складі";
 
+/* Cloudflare Turnstile: без секрету TURNSTILE_SECRET перевірка вимкнена */
+async function turnstileOk(token, request, env) {
+  if (!env.TURNSTILE_SECRET) return true;
+  if (typeof token !== "string" || !token || token.length > 2048) return false;
+  const form = new FormData();
+  form.append("secret", env.TURNSTILE_SECRET);
+  form.append("response", token);
+  const ip = request.headers.get("cf-connecting-ip");
+  if (ip) form.append("remoteip", ip);
+  try {
+    const r = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", { method: "POST", body: form });
+    const j = await r.json();
+    return j.success === true;
+  } catch (err) {
+    console.error("turnstile:", err && err.message);
+    return false;
+  }
+}
+
 /* ---------- POST /api/public/order ---------- */
 async function handleOrder(request, env, ctx) {
   const body = await request.json().catch(() => null);
   if (!body) return json({ error: "Invalid JSON" }, 400, request);
   if (body.website) return json({ error: "Invalid request" }, 400, request);
+  if (!(await turnstileOk(body.turnstileToken, request, env))) {
+    return json({ error: "Перевірка «я не робот» не пройдена, спробуйте ще раз" }, 403, request);
+  }
 
   const name = str(body.name, 120);
   const email = str(body.email, 200);
@@ -202,7 +225,8 @@ async function handleOrder(request, env, ctx) {
   for (const item of body.items) {
     if (!item || typeof item !== "object") return json({ error: "Некоректна позиція" }, 400, request);
     /* crmId може бути порожнім — тоді падаємо на sku / id товару. Це slug товару у «Складі» CRM. */
-    const crmId = str(item.crmId, 100) || str(item.sku, 100) || str(item.id, 100);
+    const crmId = str(item.crmId, 100) || str(item.sku, 100) || str(item.id, 100) || str(item.slug, 100) ||
+      str(String(item.fullSlug || "").split("/").filter(Boolean).pop(), 100);
     if (!crmId) return json({ error: "Позиція без ідентифікатора" }, 400, request);
     const fullSlug = str(item.fullSlug, 500) || str(item.url, 500) || str(item.slug, 500);
     items.push({
@@ -211,7 +235,9 @@ async function handleOrder(request, env, ctx) {
       quantity: Math.max(1, Math.min(999, Math.floor(Number(item.quantity)) || 1)),
       fullSlug,
       name: str(item.title, 300) || slugTitle(fullSlug),
-      clientPriceMinor: Math.max(0, Math.round(Number(item.unitPriceMinor)) || 0),
+      // CRM рахує лише в гривнях: ціні з браузера в іншій валюті не довіряємо (кошик переводить USD за курсом сайту)
+      clientPriceMinor: (str(item.currency, 3) || "UAH").toUpperCase() === "UAH"
+        ? Math.max(0, Math.round(Number(item.unitPriceMinor)) || 0) : 0,
       unitPriceMinor: 0,
     });
   }
