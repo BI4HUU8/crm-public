@@ -1,8 +1,9 @@
 /* ============================================================
    crm-public — публічний API замовлень для CRM
    Пише в ту саму D1 (crm-db) через binding DB.
-   Відкрито лише два POST-ендпоінти для сайту: замовлення і зворотний зв'язок.
-   Склад для адмінки — у самій CRM (/api/catalog, за Cloudflare Access).
+   Для сайту: два POST-ендпоінти (замовлення і зворотний зв'язок).
+   Для адмінки сайту: GET / POST /api/public/catalog (склад) — за Bearer-токеном CATALOG_TOKEN.
+   Та сама логіка є в самій CRM (/api/catalog, за Cloudflare Access) — міняючи одне, міняйте й інше.
    ============================================================ */
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -403,10 +404,180 @@ async function handleContact(request, env) {
   return json({ ok: true, contact_id: contact.id }, 201, request);
 }
 
+/* ---------- /api/public/catalog: склад для адмінки (Bearer-токен) ----------
+   Те саме, що GET/POST /api/catalog у CRM (catalog.js), але для адмінки поза доменом CRM.
+   Секрет CATALOG_TOKEN (wrangler secret put CATALOG_TOKEN). Без секрету ендпоінт вимкнено (404),
+   з неправильним токеном — 401. Окремий ліміт CATALOG_LIMIT; ORDER_LIMIT каталог не зачіпає. */
+const CAT_PATH = "/api/public/catalog";
+const CAT_MAX = 200;
+const CAT_COLS = "slug, name, price_minor, stock, min_stock, track";
+const isUint = (v) => Number.isInteger(v) && v >= 0;
+
+function catJson(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "Access-Control-Allow-Origin": "*", // токен у заголовку, cookie немає — * безпечно
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Authorization, Content-Type",
+      "Access-Control-Max-Age": "86400",
+    },
+  });
+}
+const catBad = (error, status = 400) => catJson({ error }, status);
+
+/* Порівняння за сталий час: хеші однакової довжини + XOR без раннього виходу */
+async function tokenOk(given, secret) {
+  const enc = new TextEncoder();
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(given)),
+    crypto.subtle.digest("SHA-256", enc.encode(secret)),
+  ]);
+  const x = new Uint8Array(a), y = new Uint8Array(b);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+
+/* Перевірка тіла POST: повертає { items } або { error } */
+function parseCatalog(body) {
+  const list = body && Array.isArray(body.products) ? body.products : null;
+  if (!list) return { error: "Очікується { products: [...] }" };
+  if (!list.length) return { error: "Порожній список товарів" };
+  if (list.length > CAT_MAX) return { error: "Не більше " + CAT_MAX + " товарів за раз" };
+  const items = [], seen = new Set();
+  for (const [i, p] of list.entries()) {
+    const at = "Товар №" + (i + 1) + ": ";
+    if (!p || typeof p !== "object") return { error: at + "некоректний запис" };
+    const slug = p.slug;
+    if (typeof slug !== "string" || !slug || slug.length > 100 || slug !== slug.trim()) {
+      return { error: at + "slug — непорожній рядок до 100 символів без пробілів по краях" };
+    }
+    if (seen.has(slug)) return { error: at + "slug «" + slug + "» повторюється" };
+    seen.add(slug);
+    if (p.name != null && (typeof p.name !== "string" || p.name.length > 200)) return { error: at + "name — рядок до 200 символів" };
+    if (!isUint(p.price_minor)) return { error: at + "price_minor — ціле число ≥ 0 (копійки)" };
+    for (const k of ["stock", "min_stock", "expected_stock"]) {
+      if (p[k] != null && !isUint(p[k])) return { error: at + k + " — ціле число ≥ 0" };
+    }
+    if (p.track != null && p.track !== 0 && p.track !== 1) return { error: at + "track — 0 або 1" };
+    const hasStock = p.stock != null;
+    items.push({
+      slug,
+      name: p.name == null ? null : p.name.trim() || null,
+      price_minor: p.price_minor,
+      min_stock: p.min_stock ?? null,
+      track: p.track ?? null,
+      stock: hasStock ? p.stock : null,
+      expected: hasStock && p.expected_stock != null ? p.expected_stock : null,
+      // Новий товар: без кількості — без обліку, інакше залишок 0 блокував би замовлення
+      new_stock: hasStock ? p.stock : 0,
+      new_min: p.min_stock ?? 0,
+      new_track: hasStock ? (p.track ?? 1) : 0,
+    });
+  }
+  return { items };
+}
+
+async function catalogGet(env, url) {
+  const raw = url.searchParams.get("slugs");
+  if (raw === null) {
+    const { results } = await env.DB.prepare("SELECT " + CAT_COLS + " FROM products ORDER BY slug").all();
+    return catJson({ products: results });
+  }
+  const slugs = [...new Set(raw.split(",").map((s) => s.trim()).filter(Boolean))];
+  if (slugs.length > CAT_MAX) return catBad("Не більше " + CAT_MAX + " slug за раз");
+  if (!slugs.length) return catJson({ products: [] });
+  const { results } = await env.DB.prepare(
+    "SELECT " + CAT_COLS + " FROM products WHERE slug IN (SELECT value FROM json_each(?1)) ORDER BY slug"
+  ).bind(JSON.stringify(slugs)).all();
+  return catJson({ products: results });
+}
+
+/* Увесь запис — одним batch із 4 запитів, скільки б товарів не було (D1 Free) */
+async function catalogPost(request, env) {
+  const body = await request.json().catch(() => null);
+  if (!body) return catBad("Invalid JSON");
+  const { items, error } = parseCatalog(body);
+  if (error) return catBad(error);
+
+  const data = JSON.stringify(items);
+  const J = (cols) => "(SELECT " + cols.map((c) => "json_extract(value, '$." + c + "') AS " + c).join(", ") + " FROM json_each(?1))";
+  const [ins, upd, stk, cur] = await env.DB.batch([
+    // 1) нові товари
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO products (slug, name, price_minor, stock, min_stock, track) " +
+      "SELECT slug, name, price_minor, new_stock, new_min, new_track FROM " +
+      J(["slug", "name", "price_minor", "new_stock", "new_min", "new_track"]) + " RETURNING slug"
+    ).bind(data),
+    // 2) назва й ціна завжди, мінімум і облік — якщо передані; лише рядки, що справді змінилися
+    env.DB.prepare(
+      "UPDATE products SET name = j.name, price_minor = j.price_minor, " +
+      "min_stock = COALESCE(j.min_stock, products.min_stock), track = COALESCE(j.track, products.track) " +
+      "FROM " + J(["slug", "name", "price_minor", "min_stock", "track"]) + " AS j " +
+      "WHERE products.slug = j.slug AND (products.name IS NOT j.name OR products.price_minor <> j.price_minor " +
+      "OR products.min_stock <> COALESCE(j.min_stock, products.min_stock) OR products.track <> COALESCE(j.track, products.track)) " +
+      "RETURNING products.slug"
+    ).bind(data),
+    // 3) залишок — лише compare-and-set: застосовується, якщо в базі досі expected_stock
+    env.DB.prepare(
+      "UPDATE products SET stock = j.stock FROM " + J(["slug", "stock", "expected"]) + " AS j " +
+      "WHERE products.slug = j.slug AND j.stock IS NOT NULL AND j.expected IS NOT NULL " +
+      "AND products.stock = j.expected AND products.stock <> j.stock RETURNING products.slug"
+    ).bind(data),
+    // 4) поточний стан цих товарів (у тій самій транзакції)
+    env.DB.prepare(
+      "SELECT " + CAT_COLS + " FROM products WHERE slug IN (SELECT json_extract(value, '$.slug') FROM json_each(?1)) ORDER BY slug"
+    ).bind(data),
+  ]);
+
+  const added = new Set(ins.results.map((r) => r.slug));
+  const changed = new Set([...upd.results, ...stk.results].map((r) => r.slug));
+  const now = new Map(cur.results.map((r) => [r.slug, r]));
+  const out = { added: [], updated: [], unchanged: [], conflicts: [], products: cur.results };
+  for (const i of items) {
+    if (added.has(i.slug)) { out.added.push(i.slug); continue; }
+    const actual = now.get(i.slug)?.stock;
+    const conflict = i.expected !== null && actual !== i.stock;
+    if (conflict) out.conflicts.push({ slug: i.slug, expected: i.expected, actual });
+    if (changed.has(i.slug)) out.updated.push(i.slug);
+    else if (!conflict) out.unchanged.push(i.slug);
+  }
+  return catJson(out);
+}
+
+async function handleCatalog(request, env, url) {
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: catJson(null).headers });
+  if (!env.CATALOG_TOKEN) return catBad("Not found", 404); // секрет не задано — ендпоінт вимкнено
+  if (request.method !== "GET" && request.method !== "POST") return catBad("Method not allowed", 405);
+
+  /* Ліміт до перевірки токена: підбір токена теж впирається в нього */
+  if (env.CATALOG_LIMIT) {
+    const { success } = await env.CATALOG_LIMIT.limit({ key: request.headers.get("cf-connecting-ip") || "unknown" });
+    if (!success) return catBad("Забагато запитів, спробуйте за хвилину", 429);
+  }
+  const m = /^Bearer\s+(.+)$/i.exec(request.headers.get("Authorization") || "");
+  if (!m || !(await tokenOk(m[1].trim(), String(env.CATALOG_TOKEN)))) return catBad("Unauthorized", 401);
+
+  return request.method === "GET" ? catalogGet(env, url) : catalogPost(request, env);
+}
+
 /* ---------- router ---------- */
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+
+    /* Каталог складу: свій CORS, токен і ліміт (CATALOG_LIMIT) — ORDER_LIMIT його не зачіпає */
+    if (url.pathname === CAT_PATH) {
+      try {
+        return await handleCatalog(request, env, url);
+      } catch (err) {
+        console.error("crm-public catalog:", err && err.message);
+        return catBad("Помилка сервера, спробуйте пізніше", 500);
+      }
+    }
 
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: cors(request) });

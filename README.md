@@ -20,8 +20,19 @@ crm-public.be4huu.workers.dev   → без Access (2 POST-ендпоінти: з
 
 Жодного `GET` до даних, жодного `bootstrap`, `PUT` чи `DELETE`: сторонній, навіть знаючи домен, може тільки додати заявку чи замовлення — не прочитати базу.
 
-Склад для адмінки сайту (назва, ціна, залишок) живе в самій CRM: `GET` / `POST /api/catalog` на `crm.be4huu.workers.dev`
-за Cloudflare Access. Адмінка відкривається там же (`/admin/`), тож окремого токена немає.
+### Склад для адмінки: `/api/public/catalog`
+
+| Метод | Шлях | Дія |
+|---|---|---|
+| `GET` | `/api/public/catalog[?slugs=a,b]` | товари складу (`slug, name, price_minor, stock, min_stock, track`); без `slugs` — усі |
+| `POST` | `/api/public/catalog` | `{ products: [...] }` — створити/оновити (до 200 за раз), відповідь `added / updated / unchanged / conflicts / products` |
+
+Це той самий склад, що й `GET`/`POST /api/catalog` у самій CRM (за Cloudflare Access), але для адмінки поза доменом CRM. Правила тіла POST ті самі (`catalog.js` у `crm`): назва й ціна (`price_minor`, копійки) пишуться завжди, `min_stock`/`track` — якщо передані, залишок — лише compare-and-set (`stock` + `expected_stock`: застосується, якщо в базі досі `expected_stock`, інакше `conflicts`). Увесь запис — один `batch` із 4 запитів, скільки б товарів не було.
+
+- **Захист:** `Authorization: Bearer <CATALOG_TOKEN>`, порівняння за сталий час. Секрет задає власник: `wrangler secret put CATALOG_TOKEN`. Без секрету ендпоінт вимкнено (`404`), з неправильним токеном — `401`.
+- **Ліміт:** `CATALOG_LIMIT` — 30 запитів за 60 с з IP (перевіряється до токена). `ORDER_LIMIT` каталог не зачіпає.
+- **CORS:** свій — `GET, POST, OPTIONS`, заголовки `Authorization, Content-Type`, `Access-Control-Allow-Origin: *` (cookie не використовуються).
+- Логіку продубльовано з `crm/catalog.js` — міняючи одне, міняйте й інше.
 
 ## Формат замовлення
 
