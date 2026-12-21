@@ -124,7 +124,9 @@ function orderMessage({ deal, contact, items, notes }) {
     "🛒 <b>Нове замовлення #" + deal.id + "</b> (сайт)",
     "👤 " + esc([contact.first_name, contact.last_name].filter(Boolean).join(" ")) + " · " + esc(contact.phone),
     ...items.map((i) => "• " + esc(i.name || i.slug) + " × " + i.quantity +
-      (i.unitPriceMinor ? " — " + money(i.unitPriceMinor * i.quantity) + " грн" : "")),
+      (i.unitPriceMinor ? " — " + money(i.unitPriceMinor * i.quantity) + " грн" : "") +
+      (i.clientPriceMinor > 0 && i.clientPriceMinor !== i.unitPriceMinor
+        ? "\n   ⚠️ ціна на сайті " + money(i.clientPriceMinor) + " грн, у базі " + money(i.unitPriceMinor) + " грн — можливо, сайт не оновився" : "")),
     "💰 <b>" + money(Math.round(deal.amount * 100)) + " " + esc(deal.currency) + "</b>",
     notes ? esc(notes) : null,
   ].filter(Boolean).join("\n");
@@ -335,8 +337,8 @@ async function handleOrder(request, env, ctx) {
     await env.DB.batch([
       ...items.map((i) =>
         env.DB.prepare(
-          "INSERT INTO deal_items (deal_id, slug, name, quantity, unit_price_minor, crm_id, full_slug) VALUES (?, ?, ?, ?, ?, ?, ?)"
-        ).bind(deal.id, i.slug, i.name, i.quantity, i.unitPriceMinor, i.crmId, i.fullSlug)
+          "INSERT INTO deal_items (deal_id, slug, name, quantity, unit_price_minor, crm_id, full_slug, client_price_minor) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        ).bind(deal.id, i.slug, i.name, i.quantity, i.unitPriceMinor, i.crmId, i.fullSlug, i.clientPriceMinor > 0 ? i.clientPriceMinor : null)
       ),
       env.DB.prepare(
         "UPDATE products SET stock = stock - (SELECT COALESCE(SUM(di.quantity),0) FROM deal_items di WHERE di.deal_id = ?1 AND di.slug = products.slug) " +
