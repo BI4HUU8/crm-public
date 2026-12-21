@@ -145,7 +145,29 @@ async function notifyLowStock(env, s, slugs) {
     results.map((p) => "• " + esc(p.name || p.slug) + " — залишок <b>" + p.stock + "</b> (мін. " + p.min_stock + ")").join("\n"), "stock");
 }
 
+/* Канал Viber: ті самі сповіщення без даних клієнта (канал можуть читати сторонні).
+   Дубль crm/viberchannel.js — міняючи одне, міняйте й інше */
+function channelText(html) {
+  return String(html).replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
+    .split("\n").filter((l) => /^(🛒|•|💰|⚠️)/u.test(l)).join("\n").slice(0, 7000);
+}
+async function notifyViberChannel(s, html) {
+  if (!s.viber_ch_token || !s.viber_ch_from || s.viber_ch_on === "0") return;
+  try {
+    const res = await fetch("https://chatapi.viber.com/pa/post", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ auth_token: s.viber_ch_token, from: s.viber_ch_from, type: "text", text: channelText(html) }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!data || data.status !== 0) console.error("viber channel:", (data && data.status_message) || "HTTP " + res.status);
+  } catch (e) {
+    console.error("viber channel:", e && e.message);
+  }
+}
+
 async function notifyTelegram(env, s, text, kind = "order") {
+  const viber = notifyViberChannel(s, text); // паралельно: збій Viber не затримує Telegram
   const token = String(s.tg_token || "").trim();
   const chats = String(s.tg_chat_id || "").split(/[\s,;]+/).filter(Boolean);
   let result = { ok: false, error: !token ? "Не задано токен бота" : "Не задано chat_id" };
@@ -170,6 +192,7 @@ async function notifyTelegram(env, s, text, kind = "order") {
   await env.DB.prepare(
     "INSERT INTO settings (key, value) VALUES ('tg_last', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
   ).bind(JSON.stringify({ at: new Date().toISOString(), kind, ok: result.ok, error: result.ok ? "" : result.error })).run().catch(() => {});
+  await viber;
 }
 
 const STOCK_ERROR = "Недостатньо товару на складі";
@@ -272,7 +295,7 @@ async function handleOrder(request, env, ctx) {
   const dup = await duplicate();
   if (dup) return dup;
 
-  const s = await getSettings(env, ["catalog_prices", "tg_token", "tg_chat_id"]);
+  const s = await getSettings(env, ["catalog_prices", "tg_token", "tg_chat_id", "viber_ch_token", "viber_ch_from", "viber_ch_on"]);
 
   /* Товари зі «Складу» CRM: ціна й назва з каталогу, перевірка залишку */
   const slugs = [...new Set(items.map((i) => i.slug))];
@@ -580,6 +603,13 @@ export default {
         console.error("crm-public catalog:", err && err.message);
         return catBad("Помилка сервера, спробуйте пізніше", 500);
       }
+    }
+
+    /* Вебхуки Instagram / Viber і фото для них: обробляє CRM (messengers.js), підпис перевіряє теж вона.
+       Лише /webhook/*: решта CRM ззовні недоступна. Без ORDER_LIMIT — Meta і Viber шлють багато подій */
+    if (/^\/webhook\/(instagram|viber|viber-channel|media\/[0-9a-f-]{36}\.jpeg)$/.test(url.pathname)) {
+      if (Number(request.headers.get("content-length")) > 1e6) return new Response("Too large", { status: 413 });
+      return env.CRM.fetch(request);
     }
 
     if (request.method === "OPTIONS") {
