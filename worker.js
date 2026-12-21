@@ -241,9 +241,10 @@ async function handleOrder(request, env, ctx) {
   for (const item of body.items) {
     if (!item || typeof item !== "object") return json({ error: "Некоректна позиція" }, 400, request);
     /* crmId може бути порожнім — тоді падаємо на sku / id товару. Це slug товару у «Складі» CRM. */
-    const crmId = str(item.crmId, 100) || str(item.sku, 100) || str(item.id, 100) || str(item.slug, 100) ||
+    const crmIdRaw = str(item.crmId, 100) || str(item.sku, 100) || str(item.id, 100) || str(item.slug, 100) ||
       str(String(item.fullSlug || "").split("/").filter(Boolean).pop(), 100);
-    if (!crmId) return json({ error: "Позиція без ідентифікатора" }, 400, request);
+    if (!crmIdRaw) return json({ error: "Позиція без ідентифікатора" }, 400, request);
+    const crmId = crmIdRaw.replace(/^AS-0*(\d+)$/i, "$1"); // старі артикули «AS-0001» → «1»
     const fullSlug = str(item.fullSlug, 500) || str(item.url, 500) || str(item.slug, 500);
     items.push({
       crmId,
