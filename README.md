@@ -15,7 +15,7 @@ crm-public.be4huu.workers.dev   → без Access (замовлення, зво�
 
 | Метод | Шлях | Дія |
 |---|---|---|
-| `POST` | `/api/public/order` | contact + deal + позиції + списання складу + Telegram |
+| `POST` | `/api/public/order` | contact + deal + позиції + Telegram |
 | `POST` | `/api/public/contact` | contact + activity |
 | `GET` | `/api/public/np/cities?q=` | міста Нової Пошти: `{items:[{ref,name,region,label}]}` |
 | `GET` | `/api/public/np/warehouses?city=<ref>&kind=branch\|postomat&q=` | відділення або поштомати |
@@ -59,20 +59,21 @@ crm-public.be4huu.workers.dev   → без Access (замовлення, зво�
 Замовлення обробляються так само, як `POST /api/orders` у CRM:
 - `crmId` (або `sku`/`id`) = **SKU/slug товару у «Складі» CRM**. Ціна береться лише з каталогу, ціна з браузера — тільки для звірки
   (`client_price_minor`). Товару немає у «Складі» → `409` `{"error":"Товару вже немає в каталозі: …","unknown_items":["crmId"]}`.
-- Залишки списуються. Не вистачає товару → `409` `{"error":"Недостатньо товару на складі: …","out_of_stock":[{"crmId","available"}]}`.
+- Залишки тут не списуються: CRM робить це, коли замовлення виходить зі статусу «Новий». Не вистачає товару → `409` `{"error":"Недостатньо товару на складі: …","out_of_stock":[{"crmId","available"}]}`.
 - Той самий телефон у будь-якому форматі → той самий контакт. Той самий `orderId` → `200 {"duplicate":true,…}`, без дубля.
 - `payment.method` → `deals.payment_method`; сповіщення в Telegram з налаштувань CRM.
 - Відповідь містить `chat`: `{ text, links: [{channel,label,url?,done?}], token, choose }`. Клік сайт надсилає на `choose` (`POST /api/public/order/messenger`, `{ token, messenger }`) → `deals.messenger`. Viber без бота — без `url`, лише вибір.
 - Ліміт: 5 POST за 60 с з однієї IP → `429`.
 - Існуючий контакт (за телефоном) не перезаписується: email і дані доставки заповнюються лише там, де були порожні; адреса замовлення лишається в нотатках угоди.
 - Honeypot `website` і Turnstile (`turnstileToken`, секрет `TURNSTILE_SECRET`) діють і на `/api/public/order`, і на `/api/public/contact`. Без секрету перевірка Turnstile вимкнена. **Тимчасово:** для замовлень її закоментовано в `handleOrder` (`TODO: повернути перед запуском`).
-- Після списання залишок ≤ мінімуму → окреме сповіщення в Telegram (як у CRM).
+- Назва позиції береться зі «Складу»; якщо сайт надіслав іншу — вона в `deal_items.client_name` і в сповіщенні.
+- `checkPrices: true` (шле кошик): ціна сайту відрізняється від «Складу» → `409` `{"error":"Ціна змінилася: …","price_changed":[{"index","crmId","unitPriceMinor"}]}`, замовлення не створюється; кошик оновлює ціни, клієнт надсилає ще раз.
 
 Відповідь `201`: `{"ok":true,"orderNumber":"N","deal_id":N,"contact_id":N,"amountMinor":N,"items":[...]}`.
 Ціни лише в гривнях: позиція з `currency` ≠ `"UAH"` — ціна з браузера ігнорується (береться з каталогу). Кошик адмінки переводить USD у гривні за курсом сайту й шле `currency: "UAH"`, а ціну сайту — в `siteCurrency` / `sitePriceMinor`.
 Помилки `400`: порожній `items`, більше 50 позицій, позиція без ідентифікатора, немає імені, `phone` коротший за 10 цифр, некоректний email.
 
-Колонки `deal_items.crm_id` і `full_slug` CRM створює сама (міграція в `crm/schema.js`) — **спершу задеплойте `crm`**.
+Колонки `deal_items.crm_id`, `full_slug` і `client_name` CRM створює сама (міграція в `crm/schema.js`) — **спершу задеплойте `crm`**.
 
 ## Файли
 

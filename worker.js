@@ -88,6 +88,9 @@ async function findOrCreateContact(env, { name, email, phone, notes, delivery })
     dv.city || null, dv.branch || null, name, phone).first();
 }
 
+/* Назва товару на сайті й у «Складі» — та сама, якщо відрізняються лише пробіли */
+const sameName = (a, b) => String(a).replace(/\s+/g, " ").trim() === String(b).replace(/\s+/g, " ").trim();
+
 async function createContact(env, { name, email, phone, notes }) {
   const { first_name, last_name } = splitName(name);
   return env.DB
@@ -179,23 +182,12 @@ function orderMessage({ deal, contact, items, notes }) {
     ...items.map((i) => "• " + esc(i.name || i.slug) + " × " + i.quantity +
       (i.unitPriceMinor ? " — " + money(i.unitPriceMinor * i.quantity) + " грн" : "") +
       (i.clientPriceMinor > 0 && i.clientPriceMinor !== i.unitPriceMinor
-        ? "\n   ⚠️ ціна на сайті " + money(i.clientPriceMinor) + " грн, у базі " + money(i.unitPriceMinor) + " грн — можливо, сайт не оновився" : "")),
+        ? "\n   ⚠️ ціна на сайті " + money(i.clientPriceMinor) + " грн, у базі " + money(i.unitPriceMinor) + " грн — можливо, сайт не оновився" : "") +
+      (i.clientName ? "\n   ⚠️ на сайті інша назва: " + esc(i.clientName) : "")),
     "💰 <b>" + money(Math.round(deal.amount * 100)) + " " + esc(deal.currency) + "</b>",
-    notes ? esc(notes) : null,
+    // Рядки, які канал Viber пропускає (channelText), у тексті клієнта відсуваємо пробілом — у канал вони не потраплять
+    notes ? esc(notes.replace(/^(?=🛒|•|💰|⚠️)/gmu, " ")) : null,
   ].filter(Boolean).join("\n");
-}
-
-/* Товари із залишком нижче мінімуму після списання — те саме сповіщення, що й у CRM (stock.js → notifyLowStock) */
-async function notifyLowStock(env, s, slugs) {
-  const list = [...new Set(slugs.filter(Boolean))];
-  if (!list.length) return;
-  const { results } = await env.DB.prepare(
-    "SELECT slug, name, stock, min_stock FROM products WHERE track = 1 AND stock <= min_stock AND slug IN (" +
-    list.map(() => "?").join(",") + ")"
-  ).bind(...list).all();
-  if (!results.length) return;
-  await notifyTelegram(env, s, "⚠️ <b>Закінчується товар</b>\n" +
-    results.map((p) => "• " + esc(p.name || p.slug) + " — залишок <b>" + p.stock + "</b> (мін. " + p.min_stock + ")").join("\n"), "stock");
 }
 
 /* Канал Viber: ті самі сповіщення без даних клієнта (канал можуть читати сторонні).
@@ -371,7 +363,9 @@ async function handleOrder(request, env, ctx) {
   for (const i of items) {
     const p = bySlug.get(i.slug);
     i.unitPriceMinor = Math.max(0, p.price_minor || 0); // лише з каталогу; ціна сайту йде в client_price_minor для звірки
-    if (p.name) i.name = i.name || p.name;
+    // Назва — зі «Складу»; якщо на сайті інша, зберігаємо її поруч для звірки
+    i.clientName = p.name && i.name && !sameName(i.name, p.name) ? i.name : null;
+    i.name = p.name || i.name;
     need.set(i.slug, (need.get(i.slug) || 0) + i.quantity);
   }
   const short = products.filter((p) => p.track === 1 && p.stock < need.get(p.slug));
@@ -379,6 +373,17 @@ async function handleOrder(request, env, ctx) {
     return json({
       error: STOCK_ERROR + ": " + short.map((p) => (p.name || p.slug) + " — є " + Math.max(0, p.stock) + ", потрібно " + need.get(p.slug)).join("; "),
       out_of_stock: short.map((p) => ({ crmId: p.slug, available: Math.max(0, p.stock) })),
+    }, 409, request);
+  }
+
+  // Кошик просить звірити ціни (checkPrices): клієнт має побачити нову ціну до замовлення.
+  // Раніше опублікований сайт цього не вміє — для нього лишається тільки позначка менеджеру.
+  const changed = body.checkPrices ? items.filter((i) => i.clientPriceMinor > 0 && i.clientPriceMinor !== i.unitPriceMinor) : [];
+  if (changed.length) {
+    return json({
+      error: "Ціна змінилася: " + changed.map((i) => (i.name || i.slug) + " — " + money(i.unitPriceMinor) + " грн").join("; ") +
+        ". Перевірте суму й надішліть замовлення ще раз.",
+      price_changed: changed.map((i) => ({ index: items.indexOf(i), crmId: i.crmId, unitPriceMinor: i.unitPriceMinor })),
     }, 409, request);
   }
 
@@ -415,25 +420,18 @@ async function handleOrder(request, env, ctx) {
     throw e;
   }
 
-  /* Позиції + списання залишків одним пакетом: або все, або нічого.
-     Якщо паралельне замовлення встигло забрати товар, тригер trg_products_no_negative
-     у базі відхилить пакет — тоді прибираємо угоду і відповідаємо 409. */
+  /* Усі позиції одним пакетом: або все, або нічого. Склад тут не чіпаємо:
+     CRM списує товар, коли замовлення виходить зі статусу «Новий» (crm/stock.js). */
   try {
     await env.DB.batch([
       ...items.map((i) =>
         env.DB.prepare(
-          "INSERT INTO deal_items (deal_id, slug, name, quantity, unit_price_minor, crm_id, full_slug, client_price_minor) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-        ).bind(deal.id, i.slug, i.name, i.quantity, i.unitPriceMinor, i.crmId, i.fullSlug, i.clientPriceMinor > 0 ? i.clientPriceMinor : null)
+          "INSERT INTO deal_items (deal_id, slug, name, quantity, unit_price_minor, crm_id, full_slug, client_price_minor, client_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        ).bind(deal.id, i.slug, i.name, i.quantity, i.unitPriceMinor, i.crmId, i.fullSlug, i.clientPriceMinor > 0 ? i.clientPriceMinor : null, i.clientName)
       ),
-      env.DB.prepare(
-        "UPDATE products SET stock = stock - (SELECT COALESCE(SUM(di.quantity),0) FROM deal_items di WHERE di.deal_id = ?1 AND di.slug = products.slug) " +
-        "WHERE track = 1 AND slug IN (SELECT slug FROM deal_items WHERE deal_id = ?1 AND slug IS NOT NULL)"
-      ).bind(deal.id),
-      env.DB.prepare("UPDATE deals SET stock_applied = 1 WHERE id = ?").bind(deal.id),
     ]);
   } catch (e) {
     await env.DB.prepare("DELETE FROM deals WHERE id = ?").bind(deal.id).run().catch(() => {});
-    if (String(e.message || e).includes(STOCK_ERROR)) return json({ error: STOCK_ERROR }, 409, request);
     throw e;
   }
 
@@ -443,7 +441,6 @@ async function handleOrder(request, env, ctx) {
     .catch((e) => { console.error("chat_token:", e && e.message); chatToken = null; });
 
   ctx.waitUntil(notifyTelegram(env, s, orderMessage({ deal, contact, items, notes: dealNotes })).catch(() => {}));
-  ctx.waitUntil(notifyLowStock(env, s, items.map((i) => i.slug)).catch(() => {}));
 
   const outItems = items.map((i) => ({
     crmId: i.crmId, quantity: i.quantity, fullSlug: i.fullSlug, name: i.name, unitPriceMinor: i.unitPriceMinor,
