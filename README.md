@@ -46,7 +46,7 @@ crm-public.be4huu.workers.dev   → без Access (замовлення, зво�
   "name": "Іван Петренко",
   "email": "ivan@example.com",
   "phone": "+380501234567",
-  "messenger": "Viber",
+  "messenger": "Telegram",
   "messengerContact": "@ivan",
   "items": [
     { "crmId": "12345", "quantity": 2, "fullSlug": "https://be4huu.workers.dev/Назватовару" }
@@ -62,8 +62,9 @@ crm-public.be4huu.workers.dev   → без Access (замовлення, зво�
 - Залишки тут не списуються: CRM робить це, коли замовлення виходить зі статусу «Новий». Не вистачає товару → `409` `{"error":"Недостатньо товару на складі: …","out_of_stock":[{"crmId","available"}]}`.
 - Той самий телефон у будь-якому форматі → той самий контакт. Той самий `orderId` → `200 {"duplicate":true,…}`, без дубля.
 - `payment.method` → `deals.payment_method`; сповіщення в Telegram з налаштувань CRM.
-- Відповідь містить `chat`: `{ text, links: [{channel,label,url?,done?}], token, choose }`. Клік сайт надсилає на `choose` (`POST /api/public/order/messenger`, `{ token, messenger }`) → `deals.messenger`. Viber без бота — без `url`, лише вибір.
+- Відповідь містить `chat` (`null`, якщо кнопок немає): `{ text, links: [{channel,label,url,hint?}] }`. Посилання Telegram та Instagram несуть код замовлення (`deals.chat_token`), Viber — лише дзвінок на номер магазину (`settings.viber_phone`, `viber://keypad`); `hint` сайт показує після натискання.
 - Ліміт: 5 POST за 60 с з однієї IP → `429`.
+- `name`, `phone`, `email` і `delivery` (`method, type, city, region, cityRef, branch, branchRef, street, streetRef, building, flat, address`) зберігаються в `deals.delivery` (JSON): отримувач саме цього замовлення, з нього CRM заповнює ТТН.
 - Існуючий контакт (за телефоном) не перезаписується: email і дані доставки заповнюються лише там, де були порожні; адреса замовлення лишається в нотатках угоди.
 - Honeypot `website` і Turnstile (`turnstileToken`, секрет `TURNSTILE_SECRET`) діють і на `/api/public/order`, і на `/api/public/contact`. Без секрету перевірка Turnstile вимкнена. **Тимчасово:** для замовлень її закоментовано в `handleOrder` (`TODO: повернути перед запуском`).
 - Назва позиції береться зі «Складу»; якщо сайт надіслав іншу — вона в `deal_items.client_name` і в сповіщенні.
