@@ -143,14 +143,28 @@ function chatLinks(s, token, origin) {
 /* ---------- POST /api/public/order/messenger ----------
    { token, messenger } — який месенджер клієнт обрав після покупки. Код замовлення випадковий і відомий лише покупцю. */
 const CHOOSE_PATH = "/api/public/order/messenger";
-async function handleChoose(request, env) {
+async function handleChoose(request, env, ctx) {
   const body = await request.json().catch(() => null);
   const token = String((body && body.token) || ""), messenger = String((body && body.messenger) || "");
   if (!/^[0-9a-f]{16}$/.test(token) || !["viber", "telegram", "instagram"].includes(messenger)) {
     return json({ error: "Invalid request" }, 400, request);
   }
-  const r = await env.DB.prepare("UPDATE deals SET messenger = ? WHERE chat_token = ?").bind(messenger, token).run();
-  return r.meta.changes ? json({ ok: true }, 200, request) : json({ error: "Not found" }, 404, request);
+  const deal = await env.DB.prepare(
+    "SELECT d.id, d.messenger, c.first_name, c.last_name, c.phone FROM deals d LEFT JOIN contacts c ON c.id = d.contact_id WHERE d.chat_token = ?"
+  ).bind(token).first();
+  if (!deal) return json({ error: "Not found" }, 404, request);
+  if (deal.messenger === messenger) return json({ ok: true }, 200, request); // повторний клік — без нового сповіщення
+  await env.DB.prepare("UPDATE deals SET messenger = ? WHERE id = ?").bind(messenger, deal.id).run();
+  if (messenger === "viber") {
+    // Telegram та Instagram сповіщають самі, коли клієнт відкриє чат; Viber без бота — лише звідси
+    const s = await getSettings(env, ["tg_token", "tg_chat_id", "tg_notify_messages", "viber_uri"]);
+    if (s.tg_notify_messages !== "0" && !s.viber_uri) {
+      ctx.waitUntil(notifyTelegram(env, s, "🟣 <b>Замовлення #" + deal.id + ": клієнт чекає у Viber</b>\n👤 " +
+        esc([deal.first_name, deal.last_name].filter(Boolean).join(" ")) + " · " + esc(deal.phone) +
+        "\nНапишіть йому першим: у картці замовлення є кнопка «Viber».", "message").catch(() => {}));
+    }
+  }
+  return json({ ok: true }, 200, request);
 }
 
 /* ---------- Telegram (ті самі налаштування, що в CRM: tg_token, tg_chat_id) ---------- */
@@ -672,7 +686,7 @@ export default {
         return await handleOrder(request, env, ctx);
       }
       if (url.pathname === CHOOSE_PATH && request.method === "POST") {
-        return await handleChoose(request, env);
+        return await handleChoose(request, env, ctx);
       }
       if (url.pathname === "/api/public/contact" && request.method === "POST") {
         return await handleContact(request, env);
