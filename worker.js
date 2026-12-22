@@ -119,11 +119,12 @@ async function getSettings(env, keys) {
    Кожне замовлення отримує випадковий deals.chat_token. Сайт показує кнопки з ним; коли клієнт відкриває чат,
    месенджер передає код у вебхук, і CRM (messengers.js) привʼязує розмову до замовлення. */
 const CHAT_KEYS = ["order_chat_links", "order_chat_text", "tgc_username", "viber_uri", "ig_username", "ig_account_name"];
-const DEFAULT_CHAT_TEXT = "Напишіть нам у месенджер — там швидко відповімо на питання щодо замовлення:";
+const DEFAULT_CHAT_TEXT = "Оберіть, де вам зручно спілкуватися щодо замовлення:";
 
 const newChatToken = () => [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
-function chatLinks(s, token) {
+/* Без бота Viber кнопка не має url: сайт лише надсилає вибір на chat.choose, менеджер пише клієнту сам за номером */
+function chatLinks(s, token, origin) {
   if (!token || !/^[0-9a-f]{16}$/.test(token) || s.order_chat_links === "0") return null;
   const links = [];
   if (/^\w{5,64}$/.test(s.tgc_username || "")) {
@@ -131,10 +132,25 @@ function chatLinks(s, token) {
   }
   if (s.viber_uri) {
     links.push({ channel: "viber", label: "Viber", url: "viber://pa?chatURI=" + encodeURIComponent(s.viber_uri) + "&context=" + token });
+  } else {
+    links.push({ channel: "viber", label: "Viber", done: "Дякуємо! Напишемо вам у Viber на номер із замовлення." });
   }
   const ig = /^@?([\w.]{1,30})$/.exec(s.ig_username || (/^@/.test(s.ig_account_name || "") ? s.ig_account_name : ""));
   if (ig) links.push({ channel: "instagram", label: "Instagram", url: "https://ig.me/m/" + ig[1] + "?ref=" + token });
-  return links.length ? { text: s.order_chat_text || DEFAULT_CHAT_TEXT, links } : null;
+  return { text: s.order_chat_text || DEFAULT_CHAT_TEXT, links, token, choose: origin + CHOOSE_PATH };
+}
+
+/* ---------- POST /api/public/order/messenger ----------
+   { token, messenger } — який месенджер клієнт обрав після покупки. Код замовлення випадковий і відомий лише покупцю. */
+const CHOOSE_PATH = "/api/public/order/messenger";
+async function handleChoose(request, env) {
+  const body = await request.json().catch(() => null);
+  const token = String((body && body.token) || ""), messenger = String((body && body.messenger) || "");
+  if (!/^[0-9a-f]{16}$/.test(token) || !["viber", "telegram", "instagram"].includes(messenger)) {
+    return json({ error: "Invalid request" }, 400, request);
+  }
+  const r = await env.DB.prepare("UPDATE deals SET messenger = ? WHERE chat_token = ?").bind(messenger, token).run();
+  return r.meta.changes ? json({ ok: true }, 200, request) : json({ error: "Not found" }, 404, request);
 }
 
 /* ---------- Telegram (ті самі налаштування, що в CRM: tg_token, tg_chat_id) ---------- */
@@ -313,7 +329,7 @@ async function handleOrder(request, env, ctx) {
     // SELECT *: колонки chat_token може ще не бути, поки CRM не оновила схему
     const dup = await env.DB.prepare("SELECT * FROM deals WHERE order_id = ?").bind(orderRef).first();
     if (!dup) return null;
-    const chat = chatLinks(await getSettings(env, CHAT_KEYS), dup.chat_token);
+    const chat = chatLinks(await getSettings(env, CHAT_KEYS), dup.chat_token, new URL(request.url).origin);
     return json({ ok: true, duplicate: true, orderNumber: String(dup.id), deal_id: dup.id, contact_id: dup.contact_id, chat }, 200, request);
   };
   const dup = await duplicate();
@@ -411,7 +427,7 @@ async function handleOrder(request, env, ctx) {
     crmId: i.crmId, quantity: i.quantity, fullSlug: i.fullSlug, name: i.name, unitPriceMinor: i.unitPriceMinor,
   }));
   return json(
-    { ok: true, orderNumber: String(deal.id), deal_id: deal.id, contact_id: contact.id, amountMinor, items: outItems, chat: chatLinks(s, chatToken) },
+    { ok: true, orderNumber: String(deal.id), deal_id: deal.id, contact_id: contact.id, amountMinor, items: outItems, chat: chatLinks(s, chatToken, new URL(request.url).origin) },
     201,
     request
   );
@@ -654,6 +670,9 @@ export default {
     try {
       if (url.pathname === "/api/public/order" && request.method === "POST") {
         return await handleOrder(request, env, ctx);
+      }
+      if (url.pathname === CHOOSE_PATH && request.method === "POST") {
+        return await handleChoose(request, env);
       }
       if (url.pathname === "/api/public/contact" && request.method === "POST") {
         return await handleContact(request, env);

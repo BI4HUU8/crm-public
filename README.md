@@ -59,6 +59,7 @@ crm-public.be4huu.workers.dev   → без Access (2 POST-ендпоінти: з
 - Залишки списуються. Не вистачає товару → `409` `{"error":"Недостатньо товару на складі: …","out_of_stock":[{"crmId","available"}]}`.
 - Той самий телефон у будь-якому форматі → той самий контакт. Той самий `orderId` → `200 {"duplicate":true,…}`, без дубля.
 - `payment.method` → `deals.payment_method`; сповіщення в Telegram з налаштувань CRM.
+- Відповідь містить `chat`: `{ text, links: [{channel,label,url?,done?}], token, choose }`. Клік сайт надсилає на `choose` (`POST /api/public/order/messenger`, `{ token, messenger }`) → `deals.messenger`. Viber без бота — без `url`, лише вибір.
 - Ліміт: 5 POST за 60 с з однієї IP → `429`.
 - Існуючий контакт (за телефоном) не перезаписується: email і дані доставки заповнюються лише там, де були порожні; адреса замовлення лишається в нотатках угоди.
 - Honeypot `website` і Turnstile (`turnstileToken`, секрет `TURNSTILE_SECRET`) діють і на `/api/public/order`, і на `/api/public/contact`. Без секрету перевірка Turnstile вимкнена. **Тимчасово:** для замовлень її закоментовано в `handleOrder` (`TODO: повернути перед запуском`).
