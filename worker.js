@@ -2,6 +2,7 @@
    crm-public — публічний API замовлень для CRM
    Пише в ту саму D1 (crm-db) через binding DB.
    Для сайту: два POST-ендпоінти (замовлення і зворотний зв'язок).
+   Для форми доставки в кошику: GET /api/public/np/… — довідник Нової Пошти (міста, відділення, поштомати, вулиці).
    Для адмінки сайту: GET / POST /api/public/catalog (склад) — за Bearer-токеном CATALOG_TOKEN.
    Та сама логіка є в самій CRM (/api/catalog, за Cloudflare Access) — міняючи одне, міняйте й інше.
    ============================================================ */
@@ -23,7 +24,7 @@ function cors(request) {
   const origin = request.headers.get("Origin") || "*";
   return {
     "Access-Control-Allow-Origin": origin,
-    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
     "Access-Control-Max-Age": "86400",
     "Vary": "Origin",
@@ -248,6 +249,7 @@ async function notifyTelegram(env, s, text, kind = "order") {
 }
 
 const STOCK_ERROR = "Недостатньо товару на складі";
+const UNKNOWN_ERROR = "Товару вже немає в каталозі";
 
 /* Cloudflare Turnstile: без секрету TURNSTILE_SECRET перевірка вимкнена */
 async function turnstileOk(token, request, env) {
@@ -298,7 +300,7 @@ async function handleOrder(request, env, ctx) {
   const pay = body.payment && typeof body.payment === "object" ? body.payment : null;
   const delivery = d ? { city: str(d.city, 200), branch: str(d.branch, 200) } : null;
   const deliveryNote = d
-    ? "Доставка: " + [d.method, d.city, d.branch && "Відділення: " + d.branch, d.address]
+    ? "Доставка: " + [d.method, d.city, d.region, d.branch && "Відділення: " + d.branch, d.address]
         .map((v) => str(v, 200)).filter(Boolean).join(", ")
     : null;
   const payMethod = pay ? str(pay.method, 200) : null;
@@ -349,7 +351,7 @@ async function handleOrder(request, env, ctx) {
   const dup = await duplicate();
   if (dup) return dup;
 
-  const s = await getSettings(env, ["catalog_prices", "tg_token", "tg_chat_id", "viber_ch_token", "viber_ch_from", "viber_ch_on", ...CHAT_KEYS]);
+  const s = await getSettings(env, ["tg_token", "tg_chat_id", "viber_ch_token", "viber_ch_from", "viber_ch_on", ...CHAT_KEYS]);
 
   /* Товари зі «Складу» CRM: ціна й назва з каталогу, перевірка залишку */
   const slugs = [...new Set(items.map((i) => i.slug))];
@@ -357,13 +359,19 @@ async function handleOrder(request, env, ctx) {
     "SELECT slug, name, price_minor, stock, track FROM products WHERE slug IN (" + slugs.map(() => "?").join(",") + ")"
   ).bind(...slugs).all();
   const bySlug = new Map(products.map((p) => [p.slug, p]));
+  // Товару немає у «Складі» — замовлення не приймаємо: ціну нема звідки взяти, а ціні з браузера не довіряємо
+  const unknown = items.filter((i) => !bySlug.has(i.slug));
+  if (unknown.length) {
+    return json({
+      error: UNKNOWN_ERROR + ": " + [...new Set(unknown.map((i) => i.name || i.slug))].join("; ") + ". Приберіть з кошика або зв'яжіться з нами.",
+      unknown_items: unknown.map((i) => i.crmId),
+    }, 409, request);
+  }
   const need = new Map();
   for (const i of items) {
     const p = bySlug.get(i.slug);
-    if (p && p.price_minor > 0) i.unitPriceMinor = p.price_minor;
-    // Ціні з браузера довіряємо лише якщо в CRM вимкнено «Ціни з каталогу складу»
-    else if (s.catalog_prices !== "1") i.unitPriceMinor = i.clientPriceMinor;
-    if (p && p.name) i.name = i.name || p.name;
+    i.unitPriceMinor = Math.max(0, p.price_minor || 0); // лише з каталогу; ціна сайту йде в client_price_minor для звірки
+    if (p.name) i.name = i.name || p.name;
     need.set(i.slug, (need.get(i.slug) || 0) + i.quantity);
   }
   const short = products.filter((p) => p.track === 1 && p.stock < need.get(p.slug));
@@ -487,6 +495,66 @@ async function handleContact(request, env) {
   });
 
   return json({ ok: true, contact_id: contact.id }, 201, request);
+}
+
+/* ---------- GET /api/public/np/cities | warehouses | streets: довідник Нової Пошти для форми в кошику ----------
+   cities?q=…; warehouses?city=<ref>&kind=branch|postomat&q=…; streets?city=<ref>&q=… → { items: [...] }
+   Це відкриті довідники НП: ключ API не потрібен, тож токен магазину тут не використовується. */
+const NP_PATH = "/api/public/np/";
+const NP_POSTOMAT = "f9316480-5f2d-425d-bc2c-ac7cd29decf0"; // тип «Поштомат» у довіднику НП
+const REF_RE = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+async function npDirectory(calledMethod, methodProperties) {
+  const res = await fetch("https://api.novaposhta.ua/v2.0/json/", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ apiKey: "", modelName: "Address", calledMethod, methodProperties }),
+    signal: AbortSignal.timeout(8000),
+  });
+  const data = await res.json();
+  if (!data.success) throw new Error((data.errors || []).join("; ") || "HTTP " + res.status);
+  return data.data || [];
+}
+
+async function handleNp(request, env, url) {
+  if (env.NP_LIMIT) {
+    const { success } = await env.NP_LIMIT.limit({ key: request.headers.get("cf-connecting-ip") || "unknown" });
+    if (!success) return json({ error: "Забагато запитів, спробуйте за хвилину" }, 429, request);
+  }
+  const action = url.pathname.slice(NP_PATH.length);
+  const q = (url.searchParams.get("q") || "").trim().slice(0, 60);
+  const city = url.searchParams.get("city") || "";
+  if (action !== "cities" && !REF_RE.test(city)) return json({ error: "Invalid city" }, 400, request);
+
+  let items;
+  try {
+    if (action === "cities") {
+      const found = q.length < 2 ? [] : await npDirectory("searchSettlements", { CityName: q, Limit: "20", Page: "1" });
+      items = ((found[0] && found[0].Addresses) || []).filter((a) => a.DeliveryCity).map((a) => ({
+        ref: a.DeliveryCity,
+        name: a.MainDescription || "",
+        region: [a.Region && a.Region + " " + (a.RegionTypesCode || "р-н"), a.Area && a.Area + " " + (a.ParentRegionCode || "обл.")].filter(Boolean).join(", "),
+        label: a.Present || a.MainDescription || "",
+      }));
+    } else if (action === "warehouses") {
+      const postomat = url.searchParams.get("kind") === "postomat";
+      const found = await npDirectory("getWarehouses", {
+        CityRef: city, FindByString: q, Limit: "50", Page: "1", ...(postomat ? { TypeOfWarehouseRef: NP_POSTOMAT } : {}),
+      });
+      items = found
+        .filter((w) => (w.CategoryOfWarehouse === "Postomat") === postomat && (!w.WarehouseStatus || w.WarehouseStatus === "Working"))
+        .map((w) => ({ ref: w.Ref, name: w.Description || "", number: w.Number || "" }));
+    } else if (action === "streets") {
+      const found = q.length < 2 ? [] : await npDirectory("getStreet", { CityRef: city, FindByString: q, Limit: "20", Page: "1" });
+      items = found.map((x) => ({ ref: x.Ref, name: [x.StreetsType, x.Description].filter(Boolean).join(" ") }));
+    } else return json({ error: "Not found" }, 404, request);
+  } catch (e) {
+    console.error("np:", action, e && e.message);
+    return json({ error: "Довідник Нової Пошти не відповідає" }, 502, request); // кошик дасть ввести адресу вручну
+  }
+  const res = json({ items }, 200, request);
+  res.headers.set("cache-control", "public, max-age=3600");
+  return res;
 }
 
 /* ---------- /api/public/catalog: склад для адмінки (Bearer-токен) ----------
@@ -682,6 +750,7 @@ export default {
     }
 
     try {
+      if (url.pathname.startsWith(NP_PATH) && request.method === "GET") return await handleNp(request, env, url);
       if (url.pathname === "/api/public/order" && request.method === "POST") {
         return await handleOrder(request, env, ctx);
       }

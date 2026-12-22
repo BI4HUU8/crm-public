@@ -20,6 +20,12 @@ name = "CATALOG_LIMIT"
 namespace_id = "1002"
 simple = { limit = 30, period = 60 }
 
+# Довідник Нової Пошти (підказки під час введення): 90 за 60 с з однієї IP
+[[ratelimits]]
+name = "NP_LIMIT"
+namespace_id = "1003"
+simple = { limit = 90, period = 60 }
+
 # CRM (воркер crm за Cloudflare Access): /webhook/* від Meta і Viber передаємо йому напряму
 [[services]]
 binding = "CRM"

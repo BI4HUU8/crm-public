@@ -8,7 +8,7 @@
 
 ```
 crm.be4huu.workers.dev          → Access (CRM, приватна)
-crm-public.be4huu.workers.dev   → без Access (2 POST-ендпоінти: замовлення і зворотний зв'язок)
+crm-public.be4huu.workers.dev   → без Access (замовлення, зворотний зв'язок, довідник Нової Пошти)
 ```
 
 ## Що відкрито
@@ -17,8 +17,11 @@ crm-public.be4huu.workers.dev   → без Access (2 POST-ендпоінти: з
 |---|---|---|
 | `POST` | `/api/public/order` | contact + deal + позиції + списання складу + Telegram |
 | `POST` | `/api/public/contact` | contact + activity |
+| `GET` | `/api/public/np/cities?q=` | міста Нової Пошти: `{items:[{ref,name,region,label}]}` |
+| `GET` | `/api/public/np/warehouses?city=<ref>&kind=branch\|postomat&q=` | відділення або поштомати |
+| `GET` | `/api/public/np/streets?city=<ref>&q=` | вулиці (для кур'єра) |
 
-Жодного `GET` до даних, жодного `bootstrap`, `PUT` чи `DELETE`: сторонній, навіть знаючи домен, може тільки додати заявку чи замовлення — не прочитати базу.
+`/np/*` — відкриті довідники Нової Пошти для форми в кошику (без ключа API, ліміт `NP_LIMIT` — 90 за хвилину з IP). Жодного `GET` до даних CRM, жодного `bootstrap`, `PUT` чи `DELETE`: сторонній, навіть знаючи домен, може тільки додати заявку чи замовлення — не прочитати базу.
 
 ### Склад для адмінки: `/api/public/catalog`
 
@@ -54,8 +57,8 @@ crm-public.be4huu.workers.dev   → без Access (2 POST-ендпоінти: з
 Необов'язково: `notes`, `source`, `email`, `messenger`, `messengerContact`, `delivery`, `payment`, `orderId`.
 
 Замовлення обробляються так само, як `POST /api/orders` у CRM:
-- `crmId` (або `sku`/`id`) = **SKU/slug товару у «Складі» CRM**. Ціна й назва беруться з каталогу; ціна з браузера —
-  лише якщо в CRM вимкнено «Ціни з каталогу складу» і товару немає в каталозі.
+- `crmId` (або `sku`/`id`) = **SKU/slug товару у «Складі» CRM**. Ціна береться лише з каталогу, ціна з браузера — тільки для звірки
+  (`client_price_minor`). Товару немає у «Складі» → `409` `{"error":"Товару вже немає в каталозі: …","unknown_items":["crmId"]}`.
 - Залишки списуються. Не вистачає товару → `409` `{"error":"Недостатньо товару на складі: …","out_of_stock":[{"crmId","available"}]}`.
 - Той самий телефон у будь-якому форматі → той самий контакт. Той самий `orderId` → `200 {"duplicate":true,…}`, без дубля.
 - `payment.method` → `deals.payment_method`; сповіщення в Telegram з налаштувань CRM.
@@ -104,7 +107,7 @@ curl -i -X POST https://crm-public.be4huu.workers.dev/api/public/contact \
 
 ## CORS
 
-`Access-Control-Allow-Origin` віддзеркалює `Origin` запиту, тому запити можна слати з будь-якого вашого сайту. Дозволено `POST, OPTIONS` і `Content-Type`. Якщо хочете обмежити — замініть у `worker.js`:
+`Access-Control-Allow-Origin` віддзеркалює `Origin` запиту, тому запити можна слати з будь-якого вашого сайту. Дозволено `GET, POST, OPTIONS` і `Content-Type`. Якщо хочете обмежити — замініть у `worker.js`:
 
 ```js
 const ALLOWED_ORIGINS = ["https://ваш-сайт.com", "https://www.ваш-сайт.com"];
