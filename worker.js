@@ -118,7 +118,7 @@ async function getSettings(env, keys) {
 /* ---------- Кнопки месенджерів після замовлення ----------
    Кожне замовлення отримує випадковий deals.chat_token. Сайт показує кнопки з ним; коли клієнт відкриває чат,
    месенджер передає код у вебхук, і CRM (messengers.js) привʼязує розмову до замовлення. */
-const CHAT_KEYS = ["order_chat_links", "order_chat_text", "tgc_username", "viber_uri", "ig_account_name"];
+const CHAT_KEYS = ["order_chat_links", "order_chat_text", "tgc_username", "viber_uri", "ig_username", "ig_account_name"];
 const DEFAULT_CHAT_TEXT = "Напишіть нам у месенджер — там швидко відповімо на питання щодо замовлення:";
 
 const newChatToken = () => [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -132,7 +132,7 @@ function chatLinks(s, token) {
   if (s.viber_uri) {
     links.push({ channel: "viber", label: "Viber", url: "viber://pa?chatURI=" + encodeURIComponent(s.viber_uri) + "&context=" + token });
   }
-  const ig = /^@([\w.]{1,30})$/.exec(s.ig_account_name || "");
+  const ig = /^@?([\w.]{1,30})$/.exec(s.ig_username || (/^@/.test(s.ig_account_name || "") ? s.ig_account_name : ""));
   if (ig) links.push({ channel: "instagram", label: "Instagram", url: "https://ig.me/m/" + ig[1] + "?ref=" + token });
   return links.length ? { text: s.order_chat_text || DEFAULT_CHAT_TEXT, links } : null;
 }
