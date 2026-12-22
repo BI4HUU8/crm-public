@@ -115,6 +115,28 @@ async function getSettings(env, keys) {
   return Object.fromEntries(results.map((r) => [r.key, r.value]));
 }
 
+/* ---------- Кнопки месенджерів після замовлення ----------
+   Кожне замовлення отримує випадковий deals.chat_token. Сайт показує кнопки з ним; коли клієнт відкриває чат,
+   месенджер передає код у вебхук, і CRM (messengers.js) привʼязує розмову до замовлення. */
+const CHAT_KEYS = ["order_chat_links", "order_chat_text", "tgc_username", "viber_uri", "ig_account_name"];
+const DEFAULT_CHAT_TEXT = "Напишіть нам у месенджер — там швидко відповімо на питання щодо замовлення:";
+
+const newChatToken = () => [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+function chatLinks(s, token) {
+  if (!token || !/^[0-9a-f]{16}$/.test(token) || s.order_chat_links === "0") return null;
+  const links = [];
+  if (/^\w{5,64}$/.test(s.tgc_username || "")) {
+    links.push({ channel: "telegram", label: "Telegram", url: "https://t.me/" + s.tgc_username + "?start=" + token });
+  }
+  if (s.viber_uri) {
+    links.push({ channel: "viber", label: "Viber", url: "viber://pa?chatURI=" + encodeURIComponent(s.viber_uri) + "&context=" + token });
+  }
+  const ig = /^@([\w.]{1,30})$/.exec(s.ig_account_name || "");
+  if (ig) links.push({ channel: "instagram", label: "Instagram", url: "https://ig.me/m/" + ig[1] + "?ref=" + token });
+  return links.length ? { text: s.order_chat_text || DEFAULT_CHAT_TEXT, links } : null;
+}
+
 /* ---------- Telegram (ті самі налаштування, що в CRM: tg_token, tg_chat_id) ---------- */
 const esc = (v) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const money = (minor) => String(Math.round(minor) / 100).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
@@ -287,15 +309,16 @@ async function handleOrder(request, env, ctx) {
   /* Повторна відправка того самого orderId не створює дубль */
   const duplicate = async () => {
     if (!orderRef) return null;
-    const dup = await env.DB.prepare("SELECT id, contact_id FROM deals WHERE order_id = ?").bind(orderRef).first();
-    return dup
-      ? json({ ok: true, duplicate: true, orderNumber: String(dup.id), deal_id: dup.id, contact_id: dup.contact_id }, 200, request)
-      : null;
+    // SELECT *: колонки chat_token може ще не бути, поки CRM не оновила схему
+    const dup = await env.DB.prepare("SELECT * FROM deals WHERE order_id = ?").bind(orderRef).first();
+    if (!dup) return null;
+    const chat = chatLinks(await getSettings(env, CHAT_KEYS), dup.chat_token);
+    return json({ ok: true, duplicate: true, orderNumber: String(dup.id), deal_id: dup.id, contact_id: dup.contact_id, chat }, 200, request);
   };
   const dup = await duplicate();
   if (dup) return dup;
 
-  const s = await getSettings(env, ["catalog_prices", "tg_token", "tg_chat_id", "viber_ch_token", "viber_ch_from", "viber_ch_on"]);
+  const s = await getSettings(env, ["catalog_prices", "tg_token", "tg_chat_id", "viber_ch_token", "viber_ch_from", "viber_ch_on", ...CHAT_KEYS]);
 
   /* Товари зі «Складу» CRM: ціна й назва з каталогу, перевірка залишку */
   const slugs = [...new Set(items.map((i) => i.slug))];
@@ -375,6 +398,11 @@ async function handleOrder(request, env, ctx) {
     throw e;
   }
 
+  // Окремим запитом: якщо CRM ще не додала колонку chat_token, замовлення все одно приймається, лише без кнопок
+  let chatToken = newChatToken();
+  await env.DB.prepare("UPDATE deals SET chat_token = ? WHERE id = ?").bind(chatToken, deal.id).run()
+    .catch((e) => { console.error("chat_token:", e && e.message); chatToken = null; });
+
   ctx.waitUntil(notifyTelegram(env, s, orderMessage({ deal, contact, items, notes: dealNotes })).catch(() => {}));
   ctx.waitUntil(notifyLowStock(env, s, items.map((i) => i.slug)).catch(() => {}));
 
@@ -382,7 +410,7 @@ async function handleOrder(request, env, ctx) {
     crmId: i.crmId, quantity: i.quantity, fullSlug: i.fullSlug, name: i.name, unitPriceMinor: i.unitPriceMinor,
   }));
   return json(
-    { ok: true, orderNumber: String(deal.id), deal_id: deal.id, contact_id: contact.id, amountMinor, items: outItems },
+    { ok: true, orderNumber: String(deal.id), deal_id: deal.id, contact_id: contact.id, amountMinor, items: outItems, chat: chatLinks(s, chatToken) },
     201,
     request
   );
@@ -605,9 +633,9 @@ export default {
       }
     }
 
-    /* Вебхуки Instagram / Viber і фото для них: обробляє CRM (messengers.js), підпис перевіряє теж вона.
+    /* Вебхуки Instagram / Viber / Telegram і фото для них: обробляє CRM (messengers.js), підпис і секрет перевіряє теж вона.
        Лише /webhook/*: решта CRM ззовні недоступна. Без ORDER_LIMIT — Meta і Viber шлють багато подій */
-    if (/^\/webhook\/(instagram|viber|viber-channel|media\/[0-9a-f-]{36}\.jpeg)$/.test(url.pathname)) {
+    if (/^\/webhook\/(instagram|viber|viber-channel|telegram|media\/[0-9a-f-]{36}\.jpeg)$/.test(url.pathname)) {
       if (Number(request.headers.get("content-length")) > 1e6) return new Response("Too large", { status: 413 });
       return env.CRM.fetch(request);
     }
