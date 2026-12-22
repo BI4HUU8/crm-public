@@ -61,7 +61,7 @@ crm-public.be4huu.workers.dev   → без Access (2 POST-ендпоінти: з
 - `payment.method` → `deals.payment_method`; сповіщення в Telegram з налаштувань CRM.
 - Ліміт: 5 POST за 60 с з однієї IP → `429`.
 - Існуючий контакт (за телефоном) не перезаписується: email і дані доставки заповнюються лише там, де були порожні; адреса замовлення лишається в нотатках угоди.
-- Honeypot `website` і Turnstile (`turnstileToken`, секрет `TURNSTILE_SECRET`) діють і на `/api/public/order`, і на `/api/public/contact`. Без секрету перевірка Turnstile вимкнена.
+- Honeypot `website` і Turnstile (`turnstileToken`, секрет `TURNSTILE_SECRET`) діють і на `/api/public/order`, і на `/api/public/contact`. Без секрету перевірка Turnstile вимкнена. **Тимчасово:** для замовлень її закоментовано в `handleOrder` (`TODO: повернути перед запуском`).
 - Після списання залишок ≤ мінімуму → окреме сповіщення в Telegram (як у CRM).
 
 Відповідь `201`: `{"ok":true,"orderNumber":"N","deal_id":N,"contact_id":N,"amountMinor":N,"items":[...]}`.

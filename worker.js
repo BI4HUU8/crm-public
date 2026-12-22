@@ -243,9 +243,10 @@ async function handleOrder(request, env, ctx) {
   const body = await request.json().catch(() => null);
   if (!body) return json({ error: "Invalid JSON" }, 400, request);
   if (body.website) return json({ error: "Invalid request" }, 400, request);
-  if (!(await turnstileOk(body.turnstileToken, request, env))) {
-    return json({ error: "Перевірка «я не робот» не пройдена, спробуйте ще раз" }, 403, request);
-  }
+  // TODO: повернути перед запуском — на час розробки Turnstile для замовлень вимкнено
+  // if (!(await turnstileOk(body.turnstileToken, request, env))) {
+  //   return json({ error: "Перевірка «я не робот» не пройдена, спробуйте ще раз" }, 403, request);
+  // }
 
   const name = str(body.name, 120);
   const email = str(body.email, 200);
