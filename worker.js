@@ -49,6 +49,9 @@ function str(v, max = 500) {
   return s.slice(0, max);
 }
 
+/* Однорядкове поле (імʼя, телефон, місто, назва): перенос рядка підробив би рядки сповіщення в Telegram */
+const line = (v, max) => str(v === undefined || v === null ? null : String(v).replace(/\s+/g, " "), max);
+
 function splitName(full) {
   const parts = String(full || "").trim().split(/\s+/);
   const first_name = parts.shift() || "";
@@ -88,6 +91,16 @@ async function findOrCreateContact(env, { name, email, phone, notes, delivery })
     dv.city || null, dv.branch || null, name, phone).first();
 }
 
+/* Отримувач і адреса саме цього замовлення → deals.delivery (JSON). Контакт із тим самим телефоном може бути збережений
+   на інше імʼя чи адресу, і публічна форма його не переписує, а посилка має йти тому, хто замовив.
+   Дубль — у crm/worker.js (createOrder): міняючи одне, міняйте й інше */
+const DELIVERY_KEYS = ["method", "type", "city", "region", "cityRef", "branch", "branchRef", "street", "streetRef", "building", "flat", "address"];
+function orderDelivery(buyer, d) {
+  const out = { ...buyer };
+  for (const k of DELIVERY_KEYS) out[k] = line(d && d[k], 200);
+  return JSON.stringify(Object.fromEntries(Object.entries(out).filter(([, v]) => v)));
+}
+
 /* Назва товару на сайті й у «Складі» — та сама, якщо відрізняються лише пробіли */
 const sameName = (a, b) => String(a).replace(/\s+/g, " ").trim() === String(b).replace(/\s+/g, " ").trim();
 
@@ -120,99 +133,57 @@ async function getSettings(env, keys) {
 }
 
 /* ---------- Кнопки месенджерів після замовлення ----------
-   Кожне замовлення отримує випадковий deals.chat_token. Сайт показує кнопки з ним; коли клієнт відкриває чат,
-   месенджер передає код у вебхук, і CRM (messengers.js) привʼязує розмову до замовлення. */
-const CHAT_KEYS = ["order_chat_links", "order_chat_text", "tgc_username", "viber_uri", "ig_username", "ig_account_name"];
+   Кожне замовлення отримує випадковий deals.chat_token. Сайт показує кнопки Telegram та Instagram із ним; коли клієнт
+   відкриває чат, месенджер передає код у вебхук, і CRM (messengers.js) привʼязує розмову до замовлення.
+   Viber — лише дзвінок на номер магазину (settings.viber_phone): відкриває набирач застосунку, у CRM нічого не пише. */
+const CHAT_KEYS = ["order_chat_links", "order_chat_text", "tgc_username", "viber_phone", "ig_username", "ig_account_name"];
 const DEFAULT_CHAT_TEXT = "Оберіть, де вам зручно спілкуватися щодо замовлення:";
 
 const newChatToken = () => [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
-/* Без бота Viber кнопка не має url: сайт лише надсилає вибір на chat.choose, менеджер пише клієнту сам за номером */
-function chatLinks(s, token, origin) {
+/* "0635685378", "+38 (063) 568-53-78" → "380635685378"; не номер — "" */
+function viberDigits(phone) {
+  const d = String(phone || "").replace(/\D/g, "");
+  const full = d.length === 10 && d[0] === "0" ? "38" + d : d;
+  return full.length >= 11 && full.length <= 15 ? full : "";
+}
+
+function chatLinks(s, token) {
   if (!token || !/^[0-9a-f]{16}$/.test(token) || s.order_chat_links === "0") return null;
   const links = [];
   if (/^\w{5,64}$/.test(s.tgc_username || "")) {
     links.push({ channel: "telegram", label: "Telegram", url: "https://t.me/" + s.tgc_username + "?start=" + token });
   }
-  if (s.viber_uri) {
-    links.push({ channel: "viber", label: "Viber", url: "viber://pa?chatURI=" + encodeURIComponent(s.viber_uri) + "&context=" + token });
-  } else {
-    links.push({ channel: "viber", label: "Viber", done: "Дякуємо! Напишемо вам у Viber на номер із замовлення." });
+  const viber = viberDigits(s.viber_phone);
+  if (viber) {
+    // hint сайт показує після натискання: без застосунку Viber таке посилання нічого не відкриває
+    links.push({ channel: "viber", label: "Подзвонити у Viber", url: "viber://keypad?number=%2B" + viber, hint: "Viber не відкрився? Наш номер: +" + viber });
   }
   const ig = /^@?([\w.]{1,30})$/.exec(s.ig_username || (/^@/.test(s.ig_account_name || "") ? s.ig_account_name : ""));
   if (ig) links.push({ channel: "instagram", label: "Instagram", url: "https://ig.me/m/" + ig[1] + "?ref=" + token });
-  return { text: s.order_chat_text || DEFAULT_CHAT_TEXT, links, token, choose: origin + CHOOSE_PATH };
-}
-
-/* ---------- POST /api/public/order/messenger ----------
-   { token, messenger } — який месенджер клієнт обрав після покупки. Код замовлення випадковий і відомий лише покупцю. */
-const CHOOSE_PATH = "/api/public/order/messenger";
-async function handleChoose(request, env, ctx) {
-  const body = await request.json().catch(() => null);
-  const token = String((body && body.token) || ""), messenger = String((body && body.messenger) || "");
-  if (!/^[0-9a-f]{16}$/.test(token) || !["viber", "telegram", "instagram"].includes(messenger)) {
-    return json({ error: "Invalid request" }, 400, request);
-  }
-  const deal = await env.DB.prepare(
-    "SELECT d.id, d.messenger, c.first_name, c.last_name, c.phone FROM deals d LEFT JOIN contacts c ON c.id = d.contact_id WHERE d.chat_token = ?"
-  ).bind(token).first();
-  if (!deal) return json({ error: "Not found" }, 404, request);
-  if (deal.messenger === messenger) return json({ ok: true }, 200, request); // повторний клік — без нового сповіщення
-  await env.DB.prepare("UPDATE deals SET messenger = ? WHERE id = ?").bind(messenger, deal.id).run();
-  if (messenger === "viber") {
-    // Telegram та Instagram сповіщають самі, коли клієнт відкриє чат; Viber без бота — лише звідси
-    const s = await getSettings(env, ["tg_token", "tg_chat_id", "tg_notify_messages", "viber_uri"]);
-    if (s.tg_notify_messages !== "0" && !s.viber_uri) {
-      ctx.waitUntil(notifyTelegram(env, s, "🟣 <b>Замовлення #" + deal.id + ": клієнт чекає у Viber</b>\n👤 " +
-        esc([deal.first_name, deal.last_name].filter(Boolean).join(" ")) + " · " + esc(deal.phone) +
-        "\nНапишіть йому першим: у картці замовлення є кнопка «Viber».", "message").catch(() => {}));
-    }
-  }
-  return json({ ok: true }, 200, request);
+  return links.length ? { text: s.order_chat_text || DEFAULT_CHAT_TEXT, links } : null;
 }
 
 /* ---------- Telegram (ті самі налаштування, що в CRM: tg_token, tg_chat_id) ---------- */
 const esc = (v) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const money = (minor) => String(Math.round(minor) / 100).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
 
-function orderMessage({ deal, contact, items, notes }) {
+function orderMessage({ deal, contact, name, phone, items, notes }) {
+  const saved = [contact.first_name, contact.last_name].filter(Boolean).join(" ");
   return [
     "🛒 <b>Нове замовлення #" + deal.id + "</b> (сайт)",
-    "👤 " + esc([contact.first_name, contact.last_name].filter(Boolean).join(" ")) + " · " + esc(contact.phone),
+    "👤 " + esc(name) + " · " + esc(phone) + (saved.toLowerCase() !== name.toLowerCase() ? " (у контактах: " + esc(saved) + ")" : ""),
     ...items.map((i) => "• " + esc(i.name || i.slug) + " × " + i.quantity +
       (i.unitPriceMinor ? " — " + money(i.unitPriceMinor * i.quantity) + " грн" : "") +
       (i.clientPriceMinor > 0 && i.clientPriceMinor !== i.unitPriceMinor
         ? "\n   ⚠️ ціна на сайті " + money(i.clientPriceMinor) + " грн, у базі " + money(i.unitPriceMinor) + " грн — можливо, сайт не оновився" : "") +
       (i.clientName ? "\n   ⚠️ на сайті інша назва: " + esc(i.clientName) : "")),
     "💰 <b>" + money(Math.round(deal.amount * 100)) + " " + esc(deal.currency) + "</b>",
-    // Рядки, які канал Viber пропускає (channelText), у тексті клієнта відсуваємо пробілом — у канал вони не потраплять
-    notes ? esc(notes.replace(/^(?=🛒|•|💰|⚠️)/gmu, " ")) : null,
+    notes ? esc(notes) : null,
   ].filter(Boolean).join("\n");
 }
 
-/* Канал Viber: ті самі сповіщення без даних клієнта (канал можуть читати сторонні).
-   Дубль crm/viberchannel.js — міняючи одне, міняйте й інше */
-function channelText(html) {
-  return String(html).replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
-    .split("\n").filter((l) => /^(🛒|•|💰|⚠️)/u.test(l)).join("\n").slice(0, 7000);
-}
-async function notifyViberChannel(s, html) {
-  if (!s.viber_ch_token || !s.viber_ch_from || s.viber_ch_on === "0") return;
-  try {
-    const res = await fetch("https://chatapi.viber.com/pa/post", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ auth_token: s.viber_ch_token, from: s.viber_ch_from, type: "text", text: channelText(html) }),
-    });
-    const data = await res.json().catch(() => null);
-    if (!data || data.status !== 0) console.error("viber channel:", (data && data.status_message) || "HTTP " + res.status);
-  } catch (e) {
-    console.error("viber channel:", e && e.message);
-  }
-}
-
 async function notifyTelegram(env, s, text, kind = "order") {
-  const viber = notifyViberChannel(s, text); // паралельно: збій Viber не затримує Telegram
   const token = String(s.tg_token || "").trim();
   const chats = String(s.tg_chat_id || "").split(/[\s,;]+/).filter(Boolean);
   let result = { ok: false, error: !token ? "Не задано токен бота" : "Не задано chat_id" };
@@ -237,7 +208,6 @@ async function notifyTelegram(env, s, text, kind = "order") {
   await env.DB.prepare(
     "INSERT INTO settings (key, value) VALUES ('tg_last', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
   ).bind(JSON.stringify({ at: new Date().toISOString(), kind, ok: result.ok, error: result.ok ? "" : result.error })).run().catch(() => {});
-  await viber;
 }
 
 const STOCK_ERROR = "Недостатньо товару на складі";
@@ -272,15 +242,15 @@ async function handleOrder(request, env, ctx) {
   //   return json({ error: "Перевірка «я не робот» не пройдена, спробуйте ще раз" }, 403, request);
   // }
 
-  const name = str(body.name, 120);
-  const email = str(body.email, 200);
+  const name = line(body.name, 120);
+  const email = line(body.email, 200);
   if (!name) return json({ error: "Вкажіть ім'я" }, 400, request);
-  const phone = str(body.phone, 40);
+  const phone = line(body.phone, 40);
   if (!phone || phone.replace(/\D/g, "").length < 10) {
     return json({ error: "Вкажіть коректний телефон" }, 400, request);
   }
-  const messenger = str(body.messenger, 40);
-  const messengerContact = str(body.messengerContact, 120);
+  const messenger = line(body.messenger, 40);
+  const messengerContact = line(body.messengerContact, 120);
   if (email && !EMAIL_RE.test(email)) return json({ error: "Некоректний email" }, 400, request);
 
   const messengerNote = messengerContact
@@ -290,12 +260,13 @@ async function handleOrder(request, env, ctx) {
   /* delivery / payment — лише якщо увімкнені окремі поля; інакше все в notes */
   const d = body.delivery && typeof body.delivery === "object" ? body.delivery : null;
   const pay = body.payment && typeof body.payment === "object" ? body.payment : null;
-  const delivery = d ? { city: str(d.city, 200), branch: str(d.branch, 200) } : null;
+  // Місто контакта — з областю: однойменних сіл багато, а CRM шукає його за цим текстом
+  const delivery = d ? { city: line([d.city, d.region].filter(Boolean).join(", "), 200), branch: line(d.branch, 200) } : null;
   const deliveryNote = d
     ? "Доставка: " + [d.method, d.city, d.region, d.branch && "Відділення: " + d.branch, d.address]
-        .map((v) => str(v, 200)).filter(Boolean).join(", ")
+        .map((v) => line(v, 200)).filter(Boolean).join(", ")
     : null;
-  const payMethod = pay ? str(pay.method, 200) : null;
+  const payMethod = pay ? line(pay.method, 200) : null;
   const paymentNote = payMethod ? "Оплата: " + payMethod : null;
 
   const clientNotes = str(body.notes, 2000);
@@ -323,7 +294,7 @@ async function handleOrder(request, env, ctx) {
       slug: crmId,
       quantity: Math.max(1, Math.min(999, Math.floor(Number(item.quantity)) || 1)),
       fullSlug,
-      name: str(item.title, 300) || slugTitle(fullSlug),
+      name: line(item.title, 300) || slugTitle(fullSlug),
       // CRM рахує лише в гривнях: ціні з браузера в іншій валюті не довіряємо (кошик переводить USD за курсом сайту)
       clientPriceMinor: (str(item.currency, 3) || "UAH").toUpperCase() === "UAH"
         ? Math.max(0, Math.round(Number(item.unitPriceMinor)) || 0) : 0,
@@ -337,13 +308,13 @@ async function handleOrder(request, env, ctx) {
     // SELECT *: колонки chat_token може ще не бути, поки CRM не оновила схему
     const dup = await env.DB.prepare("SELECT * FROM deals WHERE order_id = ?").bind(orderRef).first();
     if (!dup) return null;
-    const chat = chatLinks(await getSettings(env, CHAT_KEYS), dup.chat_token, new URL(request.url).origin);
+    const chat = chatLinks(await getSettings(env, CHAT_KEYS), dup.chat_token);
     return json({ ok: true, duplicate: true, orderNumber: String(dup.id), deal_id: dup.id, contact_id: dup.contact_id, chat }, 200, request);
   };
   const dup = await duplicate();
   if (dup) return dup;
 
-  const s = await getSettings(env, ["tg_token", "tg_chat_id", "viber_ch_token", "viber_ch_from", "viber_ch_on", ...CHAT_KEYS]);
+  const s = await getSettings(env, ["tg_token", "tg_chat_id", ...CHAT_KEYS]);
 
   /* Товари зі «Складу» CRM: ціна й назва з каталогу, перевірка залишку */
   const slugs = [...new Set(items.map((i) => i.slug))];
@@ -435,18 +406,19 @@ async function handleOrder(request, env, ctx) {
     throw e;
   }
 
-  // Окремим запитом: якщо CRM ще не додала колонку chat_token, замовлення все одно приймається, лише без кнопок
+  // Окремим запитом: якщо CRM ще не додала ці колонки, замовлення все одно приймається, лише без кнопок і даних отримувача
   let chatToken = newChatToken();
-  await env.DB.prepare("UPDATE deals SET chat_token = ? WHERE id = ?").bind(chatToken, deal.id).run()
-    .catch((e) => { console.error("chat_token:", e && e.message); chatToken = null; });
+  await env.DB.prepare("UPDATE deals SET chat_token = ?, delivery = ? WHERE id = ?")
+    .bind(chatToken, orderDelivery({ name, phone, email }, d), deal.id).run()
+    .catch((e) => { console.error("chat_token, delivery:", e && e.message); chatToken = null; });
 
-  ctx.waitUntil(notifyTelegram(env, s, orderMessage({ deal, contact, items, notes: dealNotes })).catch(() => {}));
+  ctx.waitUntil(notifyTelegram(env, s, orderMessage({ deal, contact, name, phone, items, notes: dealNotes })).catch(() => {}));
 
   const outItems = items.map((i) => ({
     crmId: i.crmId, quantity: i.quantity, fullSlug: i.fullSlug, name: i.name, unitPriceMinor: i.unitPriceMinor,
   }));
   return json(
-    { ok: true, orderNumber: String(deal.id), deal_id: deal.id, contact_id: contact.id, amountMinor, items: outItems, chat: chatLinks(s, chatToken, new URL(request.url).origin) },
+    { ok: true, orderNumber: String(deal.id), deal_id: deal.id, contact_id: contact.id, amountMinor, items: outItems, chat: chatLinks(s, chatToken) },
     201,
     request
   );
@@ -462,23 +434,23 @@ async function handleContact(request, env) {
     return json({ error: "Перевірка «я не робот» не пройдена, спробуйте ще раз" }, 403, request);
   }
 
-  const name = str(body.name, 120);
-  const email = str(body.email, 200);
+  const name = line(body.name, 120);
+  const email = line(body.email, 200);
   const message = str(body.message, 4000);
   if (!name) return json({ error: "Вкажіть ім'я" }, 400, request);
   if (email && !EMAIL_RE.test(email)) return json({ error: "Некоректний email" }, 400, request);
   if (!message) return json({ error: "Введіть повідомлення" }, 400, request);
 
-  const phone = str(body.phone, 40);
-  const messenger = str(body.messenger, 40);
-  const messengerContact = str(body.messengerContact, 120);
+  const phone = line(body.phone, 40);
+  const messenger = line(body.messenger, 40);
+  const messengerContact = line(body.messengerContact, 120);
   if (!email && !phone && !messengerContact) {
     return json({ error: "Вкажіть телефон, email або месенджер" }, 400, request);
   }
   const messengerNote = messengerContact
     ? "\nЗв'язок: " + (messenger ? messenger + " " : "") + "(" + messengerContact + ")"
     : "";
-  const subject = str(body.subject, 200) || "Повідомлення з сайту";
+  const subject = line(body.subject, 200) || "Повідомлення з сайту";
   const source = str(body.source, 300);
 
   const contact = await createContact(env, { name, email, phone, notes: message + messengerNote });
@@ -729,9 +701,9 @@ export default {
       }
     }
 
-    /* Вебхуки Instagram / Viber / Telegram і фото для них: обробляє CRM (messengers.js), підпис і секрет перевіряє теж вона.
-       Лише /webhook/*: решта CRM ззовні недоступна. Без ORDER_LIMIT — Meta і Viber шлють багато подій */
-    if (/^\/webhook\/(instagram|viber|viber-channel|telegram|media\/[0-9a-f-]{36}\.jpeg)$/.test(url.pathname)) {
+    /* Вебхуки Instagram / Telegram і фото для них: обробляє CRM (messengers.js), підпис і секрет перевіряє теж вона.
+       Лише /webhook/*: решта CRM ззовні недоступна. Без ORDER_LIMIT — Meta і Telegram шлють багато подій */
+    if (/^\/webhook\/(instagram|telegram|media\/[0-9a-f-]{36}\.jpeg)$/.test(url.pathname)) {
       if (Number(request.headers.get("content-length")) > 1e6) return new Response("Too large", { status: 413 });
       return env.CRM.fetch(request);
     }
@@ -750,9 +722,6 @@ export default {
       if (url.pathname.startsWith(NP_PATH) && request.method === "GET") return await handleNp(request, env, url);
       if (url.pathname === "/api/public/order" && request.method === "POST") {
         return await handleOrder(request, env, ctx);
-      }
-      if (url.pathname === CHOOSE_PATH && request.method === "POST") {
-        return await handleChoose(request, env, ctx);
       }
       if (url.pathname === "/api/public/contact" && request.method === "POST") {
         return await handleContact(request, env);

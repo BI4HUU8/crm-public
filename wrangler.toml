@@ -26,7 +26,7 @@ name = "NP_LIMIT"
 namespace_id = "1003"
 simple = { limit = 90, period = 60 }
 
-# CRM (воркер crm за Cloudflare Access): /webhook/* від Meta і Viber передаємо йому напряму
+# CRM (воркер crm за Cloudflare Access): /webhook/* від Meta і Telegram передаємо йому напряму
 [[services]]
 binding = "CRM"
 service = "crm"
