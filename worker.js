@@ -272,7 +272,8 @@ async function handleNp(request, env, url) {
       });
       items = found
         .filter((w) => (w.CategoryOfWarehouse === "Postomat") === postomat && (!w.WarehouseStatus || w.WarehouseStatus === "Working"))
-        .map((w) => ({ ref: w.Ref, name: w.Description || "", number: w.Number || "" }));
+        .map((w) => ({ ref: w.Ref, name: w.Description || "", number: w.Number || "" }))
+        .sort((a, b) => (b.number === q) - (a.number === q)); // «30» — спершу №30: Enter у кошику бере перший рядок
     } else if (action === "streets") {
       const found = q.length < 2 ? [] : await npDirectory("getStreet", { CityRef: city, FindByString: q, Limit: "20", Page: "1" });
       items = found.map((x) => ({ ref: x.Ref, name: [x.StreetsType, x.Description].filter(Boolean).join(" ") }));

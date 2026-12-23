@@ -103,3 +103,13 @@ test("до CRM іде лише /webhook/*", async () => {
 	for (const p of ["/webhook/telegram", "/webhook/instagram", "/webhook/media/00000000-0000-4000-8000-000000000000.jpeg", "/webhook/../api/deals", "/webhook/x", "/api/deals", "/"]) await call("GET", p, null, {}, env);
 	assert.deepEqual(seen, ["/webhook/telegram", "/webhook/instagram", "/webhook/media/00000000-0000-4000-8000-000000000000.jpeg"]);
 });
+
+test("пошук відділення: точний номер — першим, решта — у порядку Нової Пошти", async () => {
+	const saved = network.net, branch = (n, extra) => ({ Ref: "r" + n, Number: n, Description: "Відділення №" + n, CategoryOfWarehouse: "Branch", WarehouseStatus: "Working", ...extra });
+	network.net = () => Response.json({ success: true, data: [branch("3"), branch("130"), branch("30"), branch("31"), branch("300", { WarehouseStatus: "Closed" }), branch("3000", { CategoryOfWarehouse: "Postomat" })] });
+	const list = async (q) => (await call("GET", "/api/public/np/warehouses?city=8d5a980d-391c-11dd-90d9-001a92567626&kind=branch&q=" + encodeURIComponent(q))).body.items.map((x) => x.number);
+	try {
+		assert.deepEqual(await list("30"), ["30", "3", "130", "31"]);
+		assert.deepEqual(await list("Хрещатик"), ["3", "130", "30", "31"]);
+	} finally { network.net = saved; }
+});
