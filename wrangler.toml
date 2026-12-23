@@ -36,5 +36,8 @@ binding = "CRM_ORDERS"
 service = "crm"
 entrypoint = "Orders"
 
+# У логах адреси — без рядка запиту; пишемо кожен десятий запит, тож не кожна помилка потрапить у логи
 [observability]
 enabled = true
+head_sampling_rate = 0.1
+redact_query_string = true
