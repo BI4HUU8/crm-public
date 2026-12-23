@@ -34,7 +34,7 @@ crm-public.be4huu.workers.dev   → без Access (замовлення, зво�
 
 - **Захист:** `Authorization: Bearer <CATALOG_TOKEN>`, порівняння за сталий час. Секрет задає власник: `wrangler secret put CATALOG_TOKEN`. Без секрету ендпоінт вимкнено (`404`), з неправильним токеном — `401`.
 - **Ліміт:** `CATALOG_LIMIT` — 30 запитів за 60 с з IP (перевіряється до токена). `ORDER_LIMIT` каталог не зачіпає.
-- **CORS:** свій — `GET, POST, OPTIONS`, заголовки `Authorization, Content-Type`, `Access-Control-Allow-Origin: *` (cookie не використовуються).
+- **CORS:** `GET, POST, OPTIONS`, заголовки `Authorization, Content-Type`; сайти — ті самі `PUBLIC_ORIGINS`.
 
 ## Формат замовлення
 
@@ -113,13 +113,11 @@ curl -i -X POST https://crm-public.be4huu.workers.dev/api/public/order \
 
 ## CORS
 
-`Access-Control-Allow-Origin` віддзеркалює `Origin` запиту, тому запити можна слати з будь-якого вашого сайту. Дозволено `GET, POST, OPTIONS` і `Content-Type`. Якщо хочете обмежити — замініть у `worker.js`:
+Читати відповіді API можуть лише сторінки сайтів зі списку `PUBLIC_ORIGINS` (`wrangler.toml`, через кому, без `/` у кінці): магазин, адмінка в CRM
+і `http://localhost` з будь-яким портом. Решта не отримує `Access-Control-Allow-Origin` зовсім. Те саме для каталогу; `*` ніде немає, cookie не дозволено.
 
-```js
-const ALLOWED_ORIGINS = ["https://ваш-сайт.com", "https://www.ваш-сайт.com"];
-```
-
-і в `cors()` повертайте `origin` лише якщо він у списку.
+**Новий сайт або власний домен — допишіть його адресу в `PUBLIC_ORIGINS` і запуште**, інакше його кошик не надішле замовлення.
+CORS стосується лише браузерів: від запитів без нього захищають ліміти, Turnstile, згода й токен каталогу.
 
 ## Якщо редактор у дашборді не дає вставити код
 

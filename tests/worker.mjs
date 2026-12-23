@@ -6,12 +6,13 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { d1, limiter, context, network } from "../../crm/tests/worker-env.mjs";
+import { d1, limiter, context, network, vars } from "../../crm/tests/worker-env.mjs";
 
 const { Orders } = await import("../../crm/worker.js");
 const api = (await import("../worker.js")).default;
 const SHOP = "https://shop.be4huu.workers.dev";
 
+vars.PUBLIC_ORIGINS = SHOP + ", https://crm.be4huu.workers.dev,http://localhost";
 const DB = d1(), ctx = context();
 const setup = (extra) => ({ CATALOG_TOKEN: "tok", TURNSTILE_SECRET: "secret", CRM_ORDERS: new Orders(ctx, { DB }), ...extra });
 network.net = (url, init) => url.host === "challenges.cloudflare.com" ? Response.json({ success: init.body.get("response") === "good" }) : null;
@@ -23,7 +24,8 @@ async function call(method, path, body, headers = {}, env = setup()) {
 		method, headers: { origin: SHOP, "cf-connecting-ip": "192.0.2.1", ...headers }, body: body && JSON.stringify(body),
 	}), env);
 	await ctx.settle();
-	return { status: res.status, headers: res.headers, body: res.headers.get("content-type")?.includes("json") ? await res.json() : null };
+	const text = await res.text();
+	return { status: res.status, headers: res.headers, body: text.startsWith("{") ? JSON.parse(text) : null };
 }
 const consent = { given: true, text: "Згоден" };
 const order = { name: "Іван", phone: "0671234567", consent, items: [{ crmId: "1", quantity: 1 }] };
@@ -62,6 +64,26 @@ test("склад — лише за токеном", async () => {
 	assert.equal((await call("GET", path, null, { authorization: "Bearer tok" }, setup({ CATALOG_TOKEN: undefined }))).status, 404);
 	const { status, body } = await call("GET", path, null, { authorization: "Bearer tok" });
 	assert.deepEqual([status, body.products.length], [200, 1]);
+});
+
+test("CORS: лише сайти зі списку, решті заголовка немає", async () => {
+	const allowed = async (origin, method, path, headers) => {
+		const res = await call(method, path, null, { origin, ...headers });
+		assert.equal(res.headers.get("vary"), "Origin");
+		assert.equal(res.headers.get("access-control-allow-credentials"), null);
+		return res.headers.get("access-control-allow-origin");
+	};
+	const bearer = { authorization: "Bearer tok" };
+	const requests = [["OPTIONS", "/api/public/order"], ["GET", "/api/public/np/x"], ["GET", "/немає"], ["OPTIONS", "/api/public/catalog"], ["GET", "/api/public/catalog", bearer], ["GET", "/api/public/catalog"]];
+	for (const [method, path, headers] of requests) {
+		for (const good of [SHOP, "https://crm.be4huu.workers.dev", "http://localhost", "http://localhost:4321"]) assert.equal(await allowed(good, method, path, headers), good);
+		for (const bad of ["https://evil.example", "null", "", "https://shop.be4huu.workers.dev.evil.example", "http://shop.be4huu.workers.dev", "http://localhost.evil.example", "http://localhost:1@evil.example", "https://localhost:1"]) {
+			assert.equal(await allowed(bad, method, path, headers), null, bad + " " + path);
+		}
+	}
+	vars.PUBLIC_ORIGINS = "";
+	assert.equal(await allowed(SHOP, "GET", "/немає"), null);
+	vars.PUBLIC_ORIGINS = SHOP;
 });
 
 test("CRM не відповідає — 500 без подробиць", async () => {

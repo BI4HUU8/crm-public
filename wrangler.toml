@@ -2,6 +2,11 @@ name = "crm-public"
 main = "worker.js"
 compatibility_date = "2025-09-01"
 
+# Сайти, чиї сторінки можуть читати відповіді API (CORS): магазин, адмінка в CRM, localhost для розробки (будь-який порт).
+# Новий сайт або домен — дописати сюди через кому, без «/» у кінці, інакше його кошик не працюватиме
+[vars]
+PUBLIC_ORIGINS = "https://shop.be4huu.workers.dev,https://crm.be4huu.workers.dev,http://localhost"
+
 # Ліміт запитів: 5 POST за 60 с з однієї IP (замовлення і контакти разом)
 [[ratelimits]]
 name = "ORDER_LIMIT"

@@ -7,6 +7,7 @@
    Для адмінки сайту: GET / POST /api/public/catalog (склад) — за Bearer-токеном CATALOG_TOKEN.
    Сам склад веде CRM (crm/catalog.js), тут — лише токен, ліміт і CORS.
    ============================================================ */
+import { env as vars } from "cloudflare:workers";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_ITEMS = 50;
@@ -21,14 +22,21 @@ function slugTitle(fullSlug) {
   try { return decodeURIComponent(last).slice(0, 300); } catch (e) { return last.slice(0, 300); }
 }
 
+/* Сайти, яким браузер віддасть відповідь: PUBLIC_ORIGINS у wrangler.toml, через кому; «http://localhost» — будь-який порт.
+   Решті заголовка немає зовсім. Vary — завжди: інакше кеш віддав би відповідь без заголовка і своєму сайту */
+function allowOrigin(request) {
+  const origin = request.headers.get("Origin");
+  const list = String(vars.PUBLIC_ORIGINS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const ok = list.includes(origin) || (list.includes("http://localhost") && /^http:\/\/localhost:\d+$/.test(origin));
+  return { ...(ok ? { "Access-Control-Allow-Origin": origin } : {}), "Vary": "Origin" };
+}
+
 function cors(request) {
-  const origin = request.headers.get("Origin") || "*";
   return {
-    "Access-Control-Allow-Origin": origin,
+    ...allowOrigin(request),
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
     "Access-Control-Max-Age": "86400",
-    "Vary": "Origin",
   };
 }
 
@@ -289,7 +297,6 @@ function catJson(data, status = 200) {
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
-      "Access-Control-Allow-Origin": "*", // токен у заголовку, cookie немає — * безпечно
       "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
       "Access-Control-Allow-Headers": "Authorization, Content-Type",
       "Access-Control-Max-Age": "86400",
@@ -335,12 +342,12 @@ export default {
 
     /* Каталог складу: свій CORS, токен і ліміт (CATALOG_LIMIT) — ORDER_LIMIT його не зачіпає */
     if (url.pathname === CAT_PATH) {
-      try {
-        return await handleCatalog(request, env, url);
-      } catch (err) {
+      const res = await handleCatalog(request, env, url).catch((err) => {
         console.error("crm-public catalog:", err && err.message);
         return catBad("Помилка сервера, спробуйте пізніше", 500);
-      }
+      });
+      for (const [k, v] of Object.entries(allowOrigin(request))) res.headers.set(k, v);
+      return res;
     }
 
     /* Вебхуки Instagram / Telegram і фото для них: обробляє CRM (messengers.js), підпис і секрет перевіряє теж вона.
