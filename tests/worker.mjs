@@ -1,0 +1,83 @@
+/*
+ * Публічний API разом зі справжньою CRM: запит → crm-public → Orders (crm) → база в памʼяті. Без сервера й мережі.
+ * Потрібен репозиторій crm поруч (../crm) з виконаним npm install.
+ *
+ *   node --test tests/worker.mjs
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import { d1, limiter, context, network } from "../../crm/tests/worker-env.mjs";
+
+const { Orders } = await import("../../crm/worker.js");
+const api = (await import("../worker.js")).default;
+const SHOP = "https://shop.be4huu.workers.dev";
+
+const DB = d1(), ctx = context();
+const setup = (extra) => ({ CATALOG_TOKEN: "tok", TURNSTILE_SECRET: "secret", CRM_ORDERS: new Orders(ctx, { DB }), ...extra });
+network.net = (url, init) => url.host === "challenges.cloudflare.com" ? Response.json({ success: init.body.get("response") === "good" }) : null;
+await setup().CRM_ORDERS.catalog("GET", "", "");
+await DB.prepare("INSERT INTO products (slug, name, price_minor, stock, track) VALUES ('1', 'Фара', 150050, 5, 1)").run();
+
+async function call(method, path, body, headers = {}, env = setup()) {
+	const res = await api.fetch(new Request("https://pub.test" + path, {
+		method, headers: { origin: SHOP, "cf-connecting-ip": "192.0.2.1", ...headers }, body: body && JSON.stringify(body),
+	}), env);
+	await ctx.settle();
+	return { status: res.status, headers: res.headers, body: res.headers.get("content-type")?.includes("json") ? await res.json() : null };
+}
+const consent = { given: true, text: "Згоден" };
+const order = { name: "Іван", phone: "0671234567", consent, items: [{ crmId: "1", quantity: 1 }] };
+const contact = { name: "Оля", email: "a@b.co", message: "Привіт", consent };
+const count = async (table) => (await DB.prepare("SELECT COUNT(*) AS n FROM " + table).first()).n;
+
+test("замовлення приймається без власного доступу до бази", async () => {
+	const { status, body } = await call("POST", "/api/public/order", { ...order, orderId: "A1" });
+	assert.equal(status, 201);
+	assert.deepEqual(Object.keys(body), ["ok", "orderNumber", "deal_id", "contact_id", "amountMinor", "items", "chat"]);
+	assert.deepEqual(body.items, [{ crmId: "1", quantity: 1, fullSlug: null, name: "Фара", unitPriceMinor: 150050 }]);
+	assert.equal((await call("POST", "/api/public/order", { ...order, orderId: "A1" })).body.duplicate, true);
+	assert.equal(await count("deals"), 1);
+});
+
+test("погане замовлення відхиляється й нічого не пише", async () => {
+	for (const [change, status] of [[{ consent: null }, 400], [{ website: "x" }, 400], [{ name: "" }, 400], [{ phone: "1" }, 400], [{ items: [] }, 400],
+		[{ items: [{ crmId: "нема" }] }, 409], [{ items: [{ crmId: "1", quantity: 6 }] }, 409]]) {
+		assert.equal((await call("POST", "/api/public/order", { ...order, ...change })).status, status, JSON.stringify(change));
+	}
+	assert.equal(await count("deals"), 1);
+});
+
+test("контактна форма: без Turnstile — 403, зі справжнім — 201", async () => {
+	assert.equal((await call("POST", "/api/public/contact", contact)).status, 403);
+	assert.equal((await call("POST", "/api/public/contact", { ...contact, turnstileToken: "bad" })).status, 403);
+	assert.equal(await count("activities"), 0);
+	assert.equal((await call("POST", "/api/public/contact", { ...contact, turnstileToken: "good" })).status, 201);
+	assert.equal(await count("activities"), 1);
+});
+
+test("склад — лише за токеном", async () => {
+	const path = "/api/public/catalog";
+	assert.equal((await call("GET", path)).status, 401);
+	assert.equal((await call("GET", path, null, { authorization: "Bearer no" })).status, 401);
+	assert.equal((await call("GET", path, null, { authorization: "Bearer tok" }, setup({ CATALOG_TOKEN: undefined }))).status, 404);
+	const { status, body } = await call("GET", path, null, { authorization: "Bearer tok" });
+	assert.deepEqual([status, body.products.length], [200, 1]);
+});
+
+test("CRM не відповідає — 500 без подробиць", async () => {
+	const { status, body } = await call("POST", "/api/public/order", order, {}, setup({ CRM_ORDERS: { place: async () => { throw new Error("D1_ERROR: таємниця"); } } }));
+	assert.deepEqual([status, body], [500, { error: "Помилка сервера, спробуйте пізніше" }]);
+});
+
+test("ліміти: понад норму — 429", async () => {
+	const env = setup({ ORDER_LIMIT: limiter(2) });
+	const codes = [];
+	for (let i = 0; i < 3; i++) codes.push((await call("POST", "/api/public/order", { ...order, consent: null }, {}, env)).status);
+	assert.deepEqual(codes, [400, 400, 429]);
+});
+
+test("до CRM іде лише /webhook/*", async () => {
+	const seen = [], env = setup({ CRM: { fetch: async (r) => { seen.push(new URL(r.url).pathname); return new Response("ok"); } } });
+	for (const p of ["/webhook/telegram", "/webhook/instagram", "/webhook/media/00000000-0000-4000-8000-000000000000.jpeg", "/webhook/../api/deals", "/webhook/x", "/api/deals", "/"]) await call("GET", p, null, {}, env);
+	assert.deepEqual(seen, ["/webhook/telegram", "/webhook/instagram", "/webhook/media/00000000-0000-4000-8000-000000000000.jpeg"]);
+});

@@ -1,6 +1,6 @@
 # crm-public
 
-Публічний API замовлень для CRM. Окремий Worker **без Cloudflare Access**, пише в ту саму базу `crm-db`.
+Публічний API замовлень для CRM. Окремий Worker **без Cloudflare Access** і **без доступу до бази**: перевіряє запит, а читає й пише CRM.
 
 ## Навіщо окремий Worker
 
@@ -30,12 +30,11 @@ crm-public.be4huu.workers.dev   → без Access (замовлення, зво�
 | `GET` | `/api/public/catalog[?slugs=a,b]` | товари складу (`slug, name, price_minor, stock, min_stock, track`); без `slugs` — усі |
 | `POST` | `/api/public/catalog` | `{ products: [...] }` — створити/оновити (до 200 за раз), відповідь `added / updated / unchanged / conflicts / products` |
 
-Це той самий склад, що й `GET`/`POST /api/catalog` у самій CRM (за Cloudflare Access), але для адмінки поза доменом CRM. Правила тіла POST ті самі (`catalog.js` у `crm`): назва й ціна (`price_minor`, копійки) пишуться завжди, `min_stock`/`track` — якщо передані, залишок — лише compare-and-set (`stock` + `expected_stock`: застосується, якщо в базі досі `expected_stock`, інакше `conflicts`). Увесь запис — один `batch` із 4 запитів, скільки б товарів не було.
+Це той самий склад, що й `GET`/`POST /api/catalog` у самій CRM (за Cloudflare Access), але для адмінки поза доменом CRM. Відповідає сама CRM (`Orders.catalog` → `catalog.js` у `crm`), зміни потрапляють у її журнал дій («Токен складу»). Правила: назва й ціна (`price_minor`, копійки) пишуться завжди, `min_stock`/`track` — якщо передані, залишок — лише compare-and-set (`stock` + `expected_stock`: застосується, якщо в базі досі `expected_stock`, інакше `conflicts`). Увесь запис — один `batch` із 4 запитів, скільки б товарів не було.
 
 - **Захист:** `Authorization: Bearer <CATALOG_TOKEN>`, порівняння за сталий час. Секрет задає власник: `wrangler secret put CATALOG_TOKEN`. Без секрету ендпоінт вимкнено (`404`), з неправильним токеном — `401`.
 - **Ліміт:** `CATALOG_LIMIT` — 30 запитів за 60 с з IP (перевіряється до токена). `ORDER_LIMIT` каталог не зачіпає.
 - **CORS:** свій — `GET, POST, OPTIONS`, заголовки `Authorization, Content-Type`, `Access-Control-Allow-Origin: *` (cookie не використовуються).
-- Логіку продубльовано з `crm/catalog.js` — міняючи одне, міняйте й інше.
 
 ## Формат замовлення
 
@@ -65,7 +64,7 @@ crm-public.be4huu.workers.dev   → без Access (замовлення, зво�
 - Залишки тут не списуються: CRM робить це, коли замовлення виходить зі статусу «Новий». Не вистачає товару → `409` `{"error":"Недостатньо товару на складі: …","out_of_stock":[{"crmId","available"}]}`.
 - Той самий телефон у будь-якому форматі → той самий контакт. Той самий `orderId` → `200 {"duplicate":true,…}`, без дубля.
 - `payment.method` → `deals.payment_method`. Це лише назва способу: онлайн-оплати немає й не буде.
-- Після збереження воркер викликає `Orders.created(id)` у CRM (binding `CRM_ORDERS`): вона надсилає сповіщення в Telegram (з повторною спробою) і пише в журнал дій. Збій сповіщення замовлення не скасовує.
+- Ціни, залишок, дублі, запис, сповіщення в Telegram (з повторною спробою) і журнал дій — справа CRM: `Orders.place` (binding `CRM_ORDERS`, `crm/weborders.js`). Збій сповіщення замовлення не скасовує.
 - Відповідь містить `chat` (`null`, якщо кнопок немає): `{ text, links: [{channel,label,url,hint?}] }`. Посилання Telegram та Instagram несуть код замовлення (`deals.chat_token`), Viber — лише дзвінок на номер магазину (`settings.viber_phone`, `viber://keypad`); `hint` сайт показує після натискання.
 - Ліміт: 5 POST за 60 с з однієї IP → `429`.
 - `name`, `phone`, `email` і `delivery` (`method, type, city, region, cityRef, branch, branchRef, street, streetRef, building, flat, address`) зберігаються в `deals.delivery` (JSON): отримувач саме цього замовлення, з нього CRM заповнює ТТН.
@@ -78,12 +77,13 @@ crm-public.be4huu.workers.dev   → без Access (замовлення, зво�
 Ціни лише в гривнях: позиція з `currency` ≠ `"UAH"` — ціна з браузера ігнорується (береться з каталогу). Кошик адмінки переводить USD у гривні за курсом сайту й шле `currency: "UAH"`, а ціну сайту — в `siteCurrency` / `sitePriceMinor`.
 Помилки `400`: немає згоди, порожній `items`, більше 50 позицій, позиція без ідентифікатора, немає імені, `phone` коротший за 10 цифр, некоректний email.
 
-Колонки, у які пише воркер, CRM створює сама (міграція в `crm/schema.js`), а клас `Orders` живе в `crm/worker.js` — **спершу задеплойте `crm`** і відкрийте CRM, щоб міграція виконалась.
+Клас `Orders` живе в `crm/worker.js` — **спершу задеплойте `crm`**, потім `crm-public`. Базу CRM мігрує сама за першого ж виклику.
 
 ## Файли
 
-- `worker.js` — роутер, валідація, INSERT-и в D1
-- `wrangler.toml` — `DB` → `crm-db`; `CRM` і `CRM_ORDERS` → воркер `crm` (вебхуки месенджерів і нові замовлення); ліміти запитів
+- `worker.js` — роутер, валідація, Turnstile, CORS, довідник Нової Пошти; SQL тут немає й не має бути
+- `wrangler.toml` — `CRM` і `CRM_ORDERS` → воркер `crm` (вебхуки месенджерів; замовлення, повідомлення, склад); ліміти запитів
+- `tests/worker.mjs` — API разом зі справжньою CRM, без сервера: `node --test tests/worker.mjs` (потрібен `../crm` після `npm install`)
 
 ## Деплой
 
@@ -95,7 +95,7 @@ wrangler secret put TURNSTILE_SECRET   # один раз: секрет Turnstile
 ```
 
 Деплой — сам після пушу в `main` репозиторію BI4HUU8/crm-public (Workers Builds); вручну: `wrangler deploy`.
-Спершу деплойте `crm` (міграція бази), потім `crm-public`.
+Спершу деплойте `crm` (методи `Orders`), потім `crm-public`.
 
 Після деплою API: `https://crm-public.be4huu.workers.dev/api/public/...`
 
@@ -110,8 +110,6 @@ curl -i -X POST https://crm-public.be4huu.workers.dev/api/public/order \
 Очікувано: `400` «Потрібна згода на обробку персональних даних…». Воркер працює, нічого не записано.
 Щоб створити справжнє тестове замовлення, додайте `"consent":{"given":true,"text":"Тест"}`: прийде `201`, замовлення й запис у журналі з'являться в CRM.
 `/api/public/contact` без токена Turnstile відповідає `403`.
-
-Локально: `wrangler dev` з локальною D1 (`wrangler d1 execute crm-db --local --file=../crm/schema.sql`).
 
 ## CORS
 

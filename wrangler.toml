@@ -2,12 +2,6 @@ name = "crm-public"
 main = "worker.js"
 compatibility_date = "2025-09-01"
 
-# Та сама база, що й у crm — crm-db
-[[d1_databases]]
-binding = "DB"
-database_name = "crm-db"
-database_id = "f02c1666-e031-4c03-9601-939560f3cc84"
-
 # Ліміт запитів: 5 POST за 60 с з однієї IP (замовлення і контакти разом)
 [[ratelimits]]
 name = "ORDER_LIMIT"
@@ -31,7 +25,7 @@ simple = { limit = 90, period = 60 }
 binding = "CRM"
 service = "crm"
 
-# Нове замовлення: CRM сповіщає в Telegram і записує його в журнал дій (клас Orders у crm/worker.js)
+# База — лише через CRM: замовлення, повідомлення, склад (клас Orders у crm/worker.js). Власного доступу до D1 тут немає
 [[services]]
 binding = "CRM_ORDERS"
 service = "crm"
