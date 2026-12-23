@@ -66,7 +66,7 @@ crm-public.be4huu.workers.dev   → без Access (замовлення, зво�
 - Ліміт: 5 POST за 60 с з однієї IP → `429`.
 - `name`, `phone`, `email` і `delivery` (`method, type, city, region, cityRef, branch, branchRef, street, streetRef, building, flat, address`) зберігаються в `deals.delivery` (JSON): отримувач саме цього замовлення, з нього CRM заповнює ТТН.
 - Існуючий контакт (за телефоном) не перезаписується: email і дані доставки заповнюються лише там, де були порожні; адреса замовлення лишається в нотатках угоди.
-- Honeypot `website` і Turnstile (`turnstileToken`, секрет `TURNSTILE_SECRET`) діють і на `/api/public/order`, і на `/api/public/contact`. Без секрету перевірка Turnstile вимкнена.
+- Honeypot `website` і Turnstile (`turnstileToken`, секрет `TURNSTILE_SECRET`) діють і на `/api/public/order`, і на `/api/public/contact`. Без секрету перевірка Turnstile вимкнена. **Тимчасово:** для замовлень її закоментовано в `handleOrder` (`TODO: повернути перед запуском`).
 - Назва позиції береться зі «Складу»; якщо сайт надіслав іншу — вона в `deal_items.client_name` і в сповіщенні.
 - `checkPrices: true` (шле кошик): ціна сайту відрізняється від «Складу» → `409` `{"error":"Ціна змінилася: …","price_changed":[{"index","crmId","unitPriceMinor"}]}`, замовлення не створюється; кошик оновлює ціни, клієнт надсилає ще раз.
 
