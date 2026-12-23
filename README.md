@@ -15,7 +15,7 @@ crm-public.be4huu.workers.dev   → без Access (замовлення, зво�
 
 | Метод | Шлях | Дія |
 |---|---|---|
-| `POST` | `/api/public/order` | contact + deal + позиції + Telegram |
+| `POST` | `/api/public/order` | contact + deal + позиції; про нове замовлення сповіщає CRM |
 | `POST` | `/api/public/contact` | contact + activity |
 | `GET` | `/api/public/np/cities?q=` | міста Нової Пошти: `{items:[{ref,name,region,label}]}` |
 | `GET` | `/api/public/np/warehouses?city=<ref>&kind=branch\|postomat&q=` | відділення або поштомати |
@@ -50,18 +50,22 @@ crm-public.be4huu.workers.dev   → без Access (замовлення, зво�
   "messengerContact": "@ivan",
   "items": [
     { "crmId": "12345", "quantity": 2, "fullSlug": "https://be4huu.workers.dev/Назватовару" }
-  ]
+  ],
+  "consent": { "given": true, "text": "Я погоджуюся на обробку моїх персональних даних", "policyUrl": "https://shop.be4huu.workers.dev/privacy/" }
 }
 ```
 
 Необов'язково: `notes`, `source`, `email`, `messenger`, `messengerContact`, `delivery`, `payment`, `orderId`.
 
-Замовлення обробляються так само, як `POST /api/orders` у CRM:
+**Згода обов'язкова** (`consent`): `given` має бути саме `true`, тобто людина сама поставила позначку у формі. Без неї — `400` `{"error":"Потрібна згода на обробку персональних даних: …"}`, нічого не зберігається. Час, текст біля позначки й адреса політики лежать у `deals.consent_at` і `deals.consent_text`, CRM показує їх у картці. Те саме для `/api/public/contact`: згода записується в нотатку завдання.
+
+Замовлення приймає лише цей воркер, у CRM окремого прийому немає:
 - `crmId` (або `sku`/`id`) = **SKU/slug товару у «Складі» CRM**. Ціна береться лише з каталогу, ціна з браузера — тільки для звірки
   (`client_price_minor`). Товару немає у «Складі» → `409` `{"error":"Товару вже немає в каталозі: …","unknown_items":["crmId"]}`.
 - Залишки тут не списуються: CRM робить це, коли замовлення виходить зі статусу «Новий». Не вистачає товару → `409` `{"error":"Недостатньо товару на складі: …","out_of_stock":[{"crmId","available"}]}`.
 - Той самий телефон у будь-якому форматі → той самий контакт. Той самий `orderId` → `200 {"duplicate":true,…}`, без дубля.
-- `payment.method` → `deals.payment_method`; сповіщення в Telegram з налаштувань CRM.
+- `payment.method` → `deals.payment_method`. Це лише назва способу: онлайн-оплати немає й не буде.
+- Після збереження воркер викликає `Orders.created(id)` у CRM (binding `CRM_ORDERS`): вона надсилає сповіщення в Telegram (з повторною спробою) і пише в журнал дій. Збій сповіщення замовлення не скасовує.
 - Відповідь містить `chat` (`null`, якщо кнопок немає): `{ text, links: [{channel,label,url,hint?}] }`. Посилання Telegram та Instagram несуть код замовлення (`deals.chat_token`), Viber — лише дзвінок на номер магазину (`settings.viber_phone`, `viber://keypad`); `hint` сайт показує після натискання.
 - Ліміт: 5 POST за 60 с з однієї IP → `429`.
 - `name`, `phone`, `email` і `delivery` (`method, type, city, region, cityRef, branch, branchRef, street, streetRef, building, flat, address`) зберігаються в `deals.delivery` (JSON): отримувач саме цього замовлення, з нього CRM заповнює ТТН.
@@ -72,14 +76,14 @@ crm-public.be4huu.workers.dev   → без Access (замовлення, зво�
 
 Відповідь `201`: `{"ok":true,"orderNumber":"N","deal_id":N,"contact_id":N,"amountMinor":N,"items":[...]}`.
 Ціни лише в гривнях: позиція з `currency` ≠ `"UAH"` — ціна з браузера ігнорується (береться з каталогу). Кошик адмінки переводить USD у гривні за курсом сайту й шле `currency: "UAH"`, а ціну сайту — в `siteCurrency` / `sitePriceMinor`.
-Помилки `400`: порожній `items`, більше 50 позицій, позиція без ідентифікатора, немає імені, `phone` коротший за 10 цифр, некоректний email.
+Помилки `400`: немає згоди, порожній `items`, більше 50 позицій, позиція без ідентифікатора, немає імені, `phone` коротший за 10 цифр, некоректний email.
 
-Колонки `deal_items.crm_id`, `full_slug` і `client_name` CRM створює сама (міграція в `crm/schema.js`) — **спершу задеплойте `crm`**.
+Колонки, у які пише воркер, CRM створює сама (міграція в `crm/schema.js`), а клас `Orders` живе в `crm/worker.js` — **спершу задеплойте `crm`** і відкрийте CRM, щоб міграція виконалась.
 
 ## Файли
 
 - `worker.js` — роутер, валідація, INSERT-и в D1
-- `wrangler.toml` — binding `DB` → `crm-db`, ліміт запитів `ORDER_LIMIT`
+- `wrangler.toml` — `DB` → `crm-db`; `CRM` і `CRM_ORDERS` → воркер `crm` (вебхуки месенджерів і нові замовлення); ліміти запитів
 
 ## Деплой
 
@@ -100,7 +104,7 @@ wrangler secret put TURNSTILE_SECRET   # один раз: секрет Turnstile
 ```bash
 curl -i -X POST https://crm-public.be4huu.workers.dev/api/public/contact \
   -H "Content-Type: application/json" \
-  -d '{"name":"Тест Тестовий","email":"test@example.com","message":"ping"}'
+  -d '{"name":"Тест Тестовий","email":"test@example.com","message":"ping","consent":{"given":true,"text":"Тест"}}'
 ```
 
 Очікувано: `201` і `{"ok":true,"contact_id":N}`. Заявка з'явиться в CRM як контакт + активність.

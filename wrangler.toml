@@ -31,5 +31,11 @@ simple = { limit = 90, period = 60 }
 binding = "CRM"
 service = "crm"
 
+# Нове замовлення: CRM сповіщає в Telegram і записує його в журнал дій (клас Orders у crm/worker.js)
+[[services]]
+binding = "CRM_ORDERS"
+service = "crm"
+entrypoint = "Orders"
+
 [observability]
 enabled = true

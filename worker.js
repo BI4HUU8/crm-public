@@ -1,7 +1,8 @@
 /* ============================================================
    crm-public — публічний API замовлень для CRM
    Пише в ту саму D1 (crm-db) через binding DB.
-   Для сайту: два POST-ендпоінти (замовлення і зворотний зв'язок).
+   Для сайту: два POST-ендпоінти (замовлення і зворотний зв'язок). Замовлення приймає лише цей воркер; про нове
+   замовлення сповіщає CRM (binding CRM_ORDERS).
    Для форми доставки в кошику: GET /api/public/np/… — довідник Нової Пошти (міста, відділення, поштомати, вулиці).
    Для адмінки сайту: GET / POST /api/public/catalog (склад) — за Bearer-токеном CATALOG_TOKEN.
    Та сама логіка є в самій CRM (/api/catalog, за Cloudflare Access) — міняючи одне, міняйте й інше.
@@ -92,14 +93,21 @@ async function findOrCreateContact(env, { name, email, phone, notes, delivery })
 }
 
 /* Отримувач і адреса саме цього замовлення → deals.delivery (JSON). Контакт із тим самим телефоном може бути збережений
-   на інше імʼя чи адресу, і публічна форма його не переписує, а посилка має йти тому, хто замовив.
-   Дубль — у crm/worker.js (createOrder): міняючи одне, міняйте й інше */
+   на інше імʼя чи адресу, і публічна форма його не переписує, а посилка має йти тому, хто замовив. */
 const DELIVERY_KEYS = ["method", "type", "city", "region", "cityRef", "branch", "branchRef", "street", "streetRef", "building", "flat", "address"];
 function orderDelivery(buyer, d) {
   const out = { ...buyer };
   for (const k of DELIVERY_KEYS) out[k] = line(d && d[k], 200);
   return JSON.stringify(Object.fromEntries(Object.entries(out).filter(([, v]) => v)));
 }
+
+/* Згода на обробку персональних даних: без неї нічого не зберігаємо. Повертає текст, на який людина погодилась, або null */
+function consentText(body) {
+  const c = body.consent;
+  if (!c || c.given !== true) return null;
+  return [line(c.text, 500), line(c.policyUrl, 300)].filter(Boolean).join(" ") || "Згоду надано";
+}
+const NO_CONSENT = "Потрібна згода на обробку персональних даних: поставте позначку у формі. Якщо позначки немає, оновіть сторінку.";
 
 /* Назва товару на сайті й у «Складі» — та сама, якщо відрізняються лише пробіли */
 const sameName = (a, b) => String(a).replace(/\s+/g, " ").trim() === String(b).replace(/\s+/g, " ").trim();
@@ -164,51 +172,7 @@ function chatLinks(s, token) {
   return links.length ? { text: s.order_chat_text || DEFAULT_CHAT_TEXT, links } : null;
 }
 
-/* ---------- Telegram (ті самі налаштування, що в CRM: tg_token, tg_chat_id) ---------- */
-const esc = (v) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const money = (minor) => String(Math.round(minor) / 100).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
-
-function orderMessage({ deal, contact, name, phone, items, notes }) {
-  const saved = [contact.first_name, contact.last_name].filter(Boolean).join(" ");
-  return [
-    "🛒 <b>Нове замовлення #" + deal.id + "</b> (сайт)",
-    "👤 " + esc(name) + " · " + esc(phone) + (saved.toLowerCase() !== name.toLowerCase() ? " (у контактах: " + esc(saved) + ")" : ""),
-    ...items.map((i) => "• " + esc(i.name || i.slug) + " × " + i.quantity +
-      (i.unitPriceMinor ? " — " + money(i.unitPriceMinor * i.quantity) + " грн" : "") +
-      (i.clientPriceMinor > 0 && i.clientPriceMinor !== i.unitPriceMinor
-        ? "\n   ⚠️ ціна на сайті " + money(i.clientPriceMinor) + " грн, у базі " + money(i.unitPriceMinor) + " грн — можливо, сайт не оновився" : "") +
-      (i.clientName ? "\n   ⚠️ на сайті інша назва: " + esc(i.clientName) : "")),
-    "💰 <b>" + money(Math.round(deal.amount * 100)) + " " + esc(deal.currency) + "</b>",
-    notes ? esc(notes) : null,
-  ].filter(Boolean).join("\n");
-}
-
-async function notifyTelegram(env, s, text, kind = "order") {
-  const token = String(s.tg_token || "").trim();
-  const chats = String(s.tg_chat_id || "").split(/[\s,;]+/).filter(Boolean);
-  let result = { ok: false, error: !token ? "Не задано токен бота" : "Не задано chat_id" };
-  if (token && chats.length) {
-    const errors = [];
-    for (const chat_id of chats) {
-      try {
-        const res = await fetch("https://api.telegram.org/bot" + token + "/sendMessage", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ chat_id, text, parse_mode: "HTML", disable_web_page_preview: true }),
-        });
-        const data = await res.json().catch(() => null);
-        if (!data || !data.ok) errors.push((data && data.description) || "HTTP " + res.status);
-      } catch (e) {
-        errors.push(String(e.message || e).split(token).join("***"));
-      }
-    }
-    result = { ok: errors.length < chats.length, error: errors.join("; ") };
-  }
-  // Той самий журнал, що показує CRM у Налаштуваннях («Остання спроба»)
-  await env.DB.prepare(
-    "INSERT INTO settings (key, value) VALUES ('tg_last', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-  ).bind(JSON.stringify({ at: new Date().toISOString(), kind, ok: result.ok, error: result.ok ? "" : result.error })).run().catch(() => {});
-}
 
 const STOCK_ERROR = "Недостатньо товару на складі";
 const UNKNOWN_ERROR = "Товару вже немає в каталозі";
@@ -241,6 +205,8 @@ async function handleOrder(request, env, ctx) {
   // if (!(await turnstileOk(body.turnstileToken, request, env))) {
   //   return json({ error: "Перевірка «я не робот» не пройдена, спробуйте ще раз" }, 403, request);
   // }
+  const consent = consentText(body);
+  if (!consent) return json({ error: NO_CONSENT }, 400, request);
 
   const name = line(body.name, 120);
   const email = line(body.email, 200);
@@ -305,8 +271,7 @@ async function handleOrder(request, env, ctx) {
   /* Повторна відправка того самого orderId не створює дубль */
   const duplicate = async () => {
     if (!orderRef) return null;
-    // SELECT *: колонки chat_token може ще не бути, поки CRM не оновила схему
-    const dup = await env.DB.prepare("SELECT * FROM deals WHERE order_id = ?").bind(orderRef).first();
+    const dup = await env.DB.prepare("SELECT id, contact_id, chat_token FROM deals WHERE order_id = ?").bind(orderRef).first();
     if (!dup) return null;
     const chat = chatLinks(await getSettings(env, CHAT_KEYS), dup.chat_token);
     return json({ ok: true, duplicate: true, orderNumber: String(dup.id), deal_id: dup.id, contact_id: dup.contact_id, chat }, 200, request);
@@ -314,7 +279,7 @@ async function handleOrder(request, env, ctx) {
   const dup = await duplicate();
   if (dup) return dup;
 
-  const s = await getSettings(env, ["tg_token", "tg_chat_id", ...CHAT_KEYS]);
+  const s = await getSettings(env, CHAT_KEYS);
 
   /* Товари зі «Складу» CRM: ціна й назва з каталогу, перевірка залишку */
   const slugs = [...new Set(items.map((i) => i.slug))];
@@ -373,14 +338,15 @@ async function handleOrder(request, env, ctx) {
 
   const contact = await findOrCreateContact(env, { name, email, phone, notes: "Created from web order", delivery });
 
+  const chatToken = newChatToken();
   let deal;
   try {
     deal = await env.DB
       .prepare(
-        "INSERT INTO deals (title, contact_id, amount, currency, stage, notes, payment_method, order_id) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *"
+        "INSERT INTO deals (title, contact_id, amount, currency, stage, notes, payment_method, order_id, chat_token, delivery, consent_at, consent_text) " +
+        "VALUES (?, ?, ?, 'UAH', 'new', ?, ?, ?, ?, ?, datetime('now'), ?) RETURNING id"
       )
-      .bind(title, contact.id, amountMinor / 100, "UAH", "new", dealNotes, payMethod, orderRef)
+      .bind(title, contact.id, amountMinor / 100, dealNotes, payMethod, orderRef, chatToken, orderDelivery({ name, phone, email }, d), consent)
       .first();
   } catch (e) {
     // Одночасна повторна відправка: унікальний індекс по order_id не дав створити дубль
@@ -406,13 +372,10 @@ async function handleOrder(request, env, ctx) {
     throw e;
   }
 
-  // Окремим запитом: якщо CRM ще не додала ці колонки, замовлення все одно приймається, лише без кнопок і даних отримувача
-  let chatToken = newChatToken();
-  await env.DB.prepare("UPDATE deals SET chat_token = ?, delivery = ? WHERE id = ?")
-    .bind(chatToken, orderDelivery({ name, phone, email }, d), deal.id).run()
-    .catch((e) => { console.error("chat_token, delivery:", e && e.message); chatToken = null; });
-
-  ctx.waitUntil(notifyTelegram(env, s, orderMessage({ deal, contact, name, phone, items, notes: dealNotes })).catch(() => {}));
+  // Сповіщення в Telegram і запис у журнал дій — справа CRM (Orders.created у crm/worker.js); замовлення вже збережене
+  ctx.waitUntil((async () => {
+    try { await env.CRM_ORDERS.created(deal.id); } catch (e) { console.error("crm orders:", e && e.message); }
+  })());
 
   const outItems = items.map((i) => ({
     crmId: i.crmId, quantity: i.quantity, fullSlug: i.fullSlug, name: i.name, unitPriceMinor: i.unitPriceMinor,
@@ -433,6 +396,9 @@ async function handleContact(request, env) {
   if (!(await turnstileOk(body.turnstileToken, request, env))) {
     return json({ error: "Перевірка «я не робот» не пройдена, спробуйте ще раз" }, 403, request);
   }
+
+  const consent = consentText(body);
+  if (!consent) return json({ error: NO_CONSENT }, 400, request);
 
   const name = line(body.name, 120);
   const email = line(body.email, 200);
@@ -458,7 +424,7 @@ async function handleContact(request, env) {
   await logActivity(env, {
     type: "note",
     subject,
-    notes: message + messengerNote + (source ? "\nДжерело: " + source : ""),
+    notes: message + messengerNote + (source ? "\nДжерело: " + source : "") + "\nЗгода на обробку даних: " + consent,
     contact_id: contact.id,
     deal_id: null,
   });
