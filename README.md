@@ -102,12 +102,14 @@ wrangler secret put TURNSTILE_SECRET   # один раз: секрет Turnstile
 ## Перевірка
 
 ```bash
-curl -i -X POST https://crm-public.be4huu.workers.dev/api/public/contact \
+curl -i -X POST https://crm-public.be4huu.workers.dev/api/public/order \
   -H "Content-Type: application/json" \
-  -d '{"name":"Тест Тестовий","email":"test@example.com","message":"ping","consent":{"given":true,"text":"Тест"}}'
+  -d '{"name":"Тест Тестовий","phone":"+380000000001","items":[{"crmId":"2","quantity":1}]}'
 ```
 
-Очікувано: `201` і `{"ok":true,"contact_id":N}`. Заявка з'явиться в CRM як контакт + активність.
+Очікувано: `400` «Потрібна згода на обробку персональних даних…». Воркер працює, нічого не записано.
+Щоб створити справжнє тестове замовлення, додайте `"consent":{"given":true,"text":"Тест"}`: прийде `201`, замовлення й запис у журналі з'являться в CRM.
+`/api/public/contact` без токена Turnstile відповідає `403`.
 
 Локально: `wrangler dev` з локальною D1 (`wrangler d1 execute crm-db --local --file=../crm/schema.sql`).
 
