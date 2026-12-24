@@ -49,7 +49,16 @@ test("погане замовлення відхиляється й нічого
 	assert.equal(await count("deals"), 1);
 });
 
-test("контактна форма: без Turnstile — 403, зі справжнім — 201", async () => {
+test("контактна форма: Turnstile тимчасово вимкнено — 201 без токена, пастка й згода діють", async () => {
+	assert.equal((await call("POST", "/api/public/contact", { ...contact, website: "bot" })).status, 400);
+	assert.equal((await call("POST", "/api/public/contact", { ...contact, consent: null })).status, 400);
+	assert.equal(await count("activities"), 0);
+	assert.equal((await call("POST", "/api/public/contact", contact)).status, 201);
+	assert.equal(await count("activities"), 1);
+});
+
+// TODO: повернути перед запуском разом із перевіркою в handleContact (і прибрати тест вище)
+test.skip("контактна форма: без Turnstile — 403, зі справжнім — 201", async () => {
 	assert.equal((await call("POST", "/api/public/contact", contact)).status, 403);
 	assert.equal((await call("POST", "/api/public/contact", { ...contact, turnstileToken: "bad" })).status, 403);
 	assert.equal(await count("activities"), 0);

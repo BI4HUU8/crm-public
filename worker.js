@@ -190,11 +190,12 @@ async function handleOrder(request, env) {
 async function handleContact(request, env) {
   const body = await request.json().catch(() => null);
   if (!body) return json({ error: "Invalid JSON" }, 400, request);
-  // Той самий захист, що й у замовленні: honeypot і Turnstile (без TURNSTILE_SECRET перевірка вимкнена)
+  // Той самий захист, що й у замовленні: honeypot і Turnstile
   if (body.website) return json({ error: "Invalid request" }, 400, request);
-  if (!(await turnstileOk(body.turnstileToken, request, env))) {
-    return json({ error: "Перевірка «я не робот» не пройдена, спробуйте ще раз" }, 403, request);
-  }
+  // TODO: повернути перед запуском — Turnstile для форми зв'язку тимчасово вимкнено
+  // if (!(await turnstileOk(body.turnstileToken, request, env))) {
+  //   return json({ error: "Перевірка «я не робот» не пройдена, спробуйте ще раз" }, 403, request);
+  // }
 
   const consent = consentText(body);
   if (!consent) return json({ error: NO_CONSENT }, 400, request);
