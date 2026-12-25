@@ -35,7 +35,7 @@ const count = async (table) => (await DB.prepare("SELECT COUNT(*) AS n FROM " + 
 test("замовлення приймається без власного доступу до бази", async () => {
 	const { status, body } = await call("POST", "/api/public/order", { ...order, orderId: "A1" });
 	assert.equal(status, 201);
-	assert.deepEqual(Object.keys(body), ["ok", "orderNumber", "deal_id", "contact_id", "amountMinor", "items", "chat"]);
+	assert.deepEqual(Object.keys(body), ["ok", "orderNumber", "deal_id", "amountMinor", "items", "chat"]);
 	assert.deepEqual(body.items, [{ crmId: "1", quantity: 1, fullSlug: null, name: "Фара", unitPriceMinor: 150050 }]);
 	assert.equal((await call("POST", "/api/public/order", { ...order, orderId: "A1" })).body.duplicate, true);
 	assert.equal(await count("deals"), 1);
