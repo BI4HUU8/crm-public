@@ -164,7 +164,7 @@ async function handleOrder(request, env) {
     const crmIdRaw = str(item.crmId, 100) || str(item.sku, 100) || str(item.id, 100) || str(item.slug, 100) ||
       str(String(item.fullSlug || "").split("/").filter(Boolean).pop(), 100);
     if (!crmIdRaw) return json({ error: "Позиція без ідентифікатора" }, 400, request);
-    const crmId = crmIdRaw.replace(/^AS-0*(\d+)$/i, "$1"); // старі артикули «AS-0001» → «1»
+    const crmId = crmIdRaw.replace(/^AS-0*(\d+)$/i, "0$1"); // старі артикули «AS-0001» → «01», як у базі CRM (schema.js)
     const fullSlug = str(item.fullSlug, 500) || str(item.url, 500) || str(item.slug, 500);
     const title = line(item.title, 300) || slugTitle(fullSlug);
     const quantity = Math.max(1, Math.floor(Number(item.quantity)) || 1);

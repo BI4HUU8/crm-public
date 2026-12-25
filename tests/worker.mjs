@@ -49,6 +49,13 @@ test("погане замовлення відхиляється й нічого
 	assert.equal(await count("deals"), 1);
 });
 
+test("старий артикул «AS-0001» — це «01» у «Складі», а не чужий товар «1»", async () => {
+	await DB.prepare("INSERT INTO products (slug, name, price_minor, stock, track) VALUES ('01', 'Стара фара', 5000, 5, 1)").run();
+	const { status, body } = await call("POST", "/api/public/order", { ...order, items: [{ crmId: "AS-0001", quantity: 1 }] });
+	assert.deepEqual([status, body.items[0].crmId, body.items[0].name], [201, "01", "Стара фара"]);
+	await DB.batch(["DELETE FROM deals WHERE id = " + body.deal_id, "DELETE FROM products WHERE slug = '01'"].map((sql) => DB.prepare(sql)));
+});
+
 test("понад 999 штук — відмова з поясненням, а не мовчки менше", async () => {
 	const { status, body } = await call("POST", "/api/public/order", { ...order, items: [{ crmId: "1", title: "Фара", quantity: 1000 }] });
 	assert.equal(status, 400);
