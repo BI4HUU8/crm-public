@@ -49,6 +49,25 @@ test("погане замовлення відхиляється й нічого
 	assert.equal(await count("deals"), 1);
 });
 
+test("понад 999 штук — відмова з поясненням, а не мовчки менше", async () => {
+	const { status, body } = await call("POST", "/api/public/order", { ...order, items: [{ crmId: "1", title: "Фара", quantity: 1000 }] });
+	assert.equal(status, 400);
+	assert.match(body.error, /Фара.*до 999/);
+	assert.match((await call("POST", "/api/public/order", { ...order, items: [{ crmId: "1", quantity: 999 }] })).body.error, /Недостатньо товару/, "999 — ще можна, але стільки немає на складі");
+});
+
+test("згода: на що погодились — пише сервер, напис із браузера — лише цитата, чужа адреса політики не береться", async () => {
+	const saved = async (c) => {
+		const { body } = await call("POST", "/api/public/order", { ...order, consent: { given: true, ...c } });
+		return (await DB.prepare("SELECT consent_text, notes FROM deals WHERE id = ?").bind(body.deal_id).first());
+	};
+	const base = "Згода на обробку персональних даних, щоб виконати замовлення.";
+	assert.deepEqual(await saved({ text: "Погоджуюсь", policyUrl: SHOP + "/privacy/" }), { consent_text: base + " Політика: " + SHOP + "/privacy/ Напис на сайті: «Погоджуюсь»", notes: "Замовлення з сайту" });
+	assert.equal((await saved({ text: "Нічого не дозволяю", policyUrl: "https://evil.test/x" })).consent_text, base + " Напис на сайті: «Нічого не дозволяю»");
+	assert.equal((await saved({ policyUrl: "javascript:alert(1)" })).consent_text, base);
+	assert.equal(await count("deals"), 4);
+});
+
 test("контактна форма: Turnstile тимчасово вимкнено — 201 без токена, пастка й згода діють", async () => {
 	assert.equal((await call("POST", "/api/public/contact", { ...contact, website: "bot" })).status, 400);
 	assert.equal((await call("POST", "/api/public/contact", { ...contact, consent: null })).status, 400);

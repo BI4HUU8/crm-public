@@ -11,6 +11,7 @@ import { env as vars } from "cloudflare:workers";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_ITEMS = 50;
+const MAX_QTY = 999; // штук одного товару; той самий максимум у кошику сайту (generator.js)
 
 /* "https://be4huu.workers.dev/Назватовару" → "Назватовару" */
 function slugTitle(fullSlug) {
@@ -24,11 +25,13 @@ function slugTitle(fullSlug) {
 
 /* Сайти, яким браузер віддасть відповідь: PUBLIC_ORIGINS у wrangler.toml, через кому; «http://localhost» — будь-який порт.
    Решті заголовка немає зовсім. Vary — завжди: інакше кеш віддав би відповідь без заголовка і своєму сайту */
+function knownSite(origin) {
+  const list = String(vars.PUBLIC_ORIGINS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  return list.includes(origin) || (list.includes("http://localhost") && /^http:\/\/localhost:\d+$/.test(origin));
+}
 function allowOrigin(request) {
   const origin = request.headers.get("Origin");
-  const list = String(vars.PUBLIC_ORIGINS || "").split(",").map((s) => s.trim()).filter(Boolean);
-  const ok = list.includes(origin) || (list.includes("http://localhost") && /^http:\/\/localhost:\d+$/.test(origin));
-  return { ...(ok ? { "Access-Control-Allow-Origin": origin } : {}), "Vary": "Origin" };
+  return { ...(knownSite(origin) ? { "Access-Control-Allow-Origin": origin } : {}), "Vary": "Origin" };
 }
 
 function cors(request) {
@@ -70,11 +73,18 @@ function orderDelivery(buyer, d) {
   return JSON.stringify(Object.fromEntries(Object.entries(out).filter(([, v]) => v)));
 }
 
-/* Згода на обробку персональних даних: без неї нічого не зберігаємо. Повертає текст, на який людина погодилась, або null */
-function consentText(body) {
+/* Згода на обробку персональних даних: без неї нічого не зберігаємо. Повертає запис про згоду або null.
+   На що саме погодилась людина (purpose), пише сервер. Те, що надіслав браузер, він лише цитує: напис біля позначки —
+   у лапках, адресу політики — тільки якщо вона на сайті зі списку PUBLIC_ORIGINS */
+function consentText(body, purpose) {
   const c = body.consent;
   if (!c || c.given !== true) return null;
-  return [line(c.text, 500), line(c.policyUrl, 300)].filter(Boolean).join(" ") || "Згоду надано";
+  const label = line(c.text, 500);
+  let policy = null;
+  try { policy = new URL(line(c.policyUrl, 300)); } catch (err) { /* політики немає */ }
+  return "Згода на обробку персональних даних, " + purpose + "." +
+    (policy && knownSite(policy.origin) ? " Політика: " + policy.href : "") +
+    (label ? " Напис на сайті: «" + label + "»" : "");
 }
 const NO_CONSENT = "Потрібна згода на обробку персональних даних: поставте позначку у формі. Якщо позначки немає, оновіть сторінку.";
 
@@ -106,7 +116,7 @@ async function handleOrder(request, env) {
   // if (!(await turnstileOk(body.turnstileToken, request, env))) {
   //   return json({ error: "Перевірка «я не робот» не пройдена, спробуйте ще раз" }, 403, request);
   // }
-  const consent = consentText(body);
+  const consent = consentText(body, "щоб виконати замовлення");
   if (!consent) return json({ error: NO_CONSENT }, 400, request);
 
   const name = line(body.name, 120);
@@ -156,11 +166,17 @@ async function handleOrder(request, env) {
     if (!crmIdRaw) return json({ error: "Позиція без ідентифікатора" }, 400, request);
     const crmId = crmIdRaw.replace(/^AS-0*(\d+)$/i, "$1"); // старі артикули «AS-0001» → «1»
     const fullSlug = str(item.fullSlug, 500) || str(item.url, 500) || str(item.slug, 500);
+    const title = line(item.title, 300) || slugTitle(fullSlug);
+    const quantity = Math.max(1, Math.floor(Number(item.quantity)) || 1);
+    // Мовчки зменшити не можна: покупець думав би, що замовив більше
+    if (quantity > MAX_QTY) {
+      return json({ error: "Забагато штук: " + (title || crmId) + " — за раз можна замовити до " + MAX_QTY + ". Зменште кількість або зв'яжіться з нами." }, 400, request);
+    }
     items.push({
       crmId,
-      quantity: Math.max(1, Math.min(999, Math.floor(Number(item.quantity)) || 1)),
+      quantity,
       fullSlug,
-      name: line(item.title, 300) || slugTitle(fullSlug),
+      name: title,
       // CRM рахує лише в гривнях: ціні з браузера в іншій валюті не довіряємо (кошик переводить USD за курсом сайту)
       clientPriceMinor: (str(item.currency, 3) || "UAH").toUpperCase() === "UAH"
         ? Math.max(0, Math.round(Number(item.unitPriceMinor)) || 0) : 0,
@@ -168,7 +184,7 @@ async function handleOrder(request, env) {
   }
 
   const dealNotes = [
-    "Website order",
+    "Замовлення з сайту",
     notes,
     orderRef ? "orderId: " + orderRef : null,
     source ? "Джерело: " + source : null,
@@ -197,7 +213,7 @@ async function handleContact(request, env) {
   //   return json({ error: "Перевірка «я не робот» не пройдена, спробуйте ще раз" }, 403, request);
   // }
 
-  const consent = consentText(body);
+  const consent = consentText(body, "щоб відповісти на звернення");
   if (!consent) return json({ error: NO_CONSENT }, 400, request);
 
   const name = line(body.name, 120);
