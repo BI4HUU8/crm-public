@@ -113,7 +113,7 @@ curl -i -X POST https://crm-public.be4huu.workers.dev/api/public/order \
 
 ## CORS
 
-Читати відповіді API можуть лише сторінки сайтів зі списку `PUBLIC_ORIGINS` (`wrangler.toml`, через кому, без `/` у кінці): магазин, адмінка в CRM
+Читати відповіді API можуть лише сторінки сайтів зі списку `PUBLIC_ORIGINS` (`wrangler.toml`, через кому, без `/` у кінці): магазин, сайти на GitHub Pages (`bi4huu8.github.io`), адмінка в CRM
 і `http://localhost` з будь-яким портом. Решта не отримує `Access-Control-Allow-Origin` зовсім. Те саме для каталогу; `*` ніде немає, cookie не дозволено.
 
 **Новий сайт або власний домен — допишіть його адресу в `PUBLIC_ORIGINS` і запуште**, інакше його кошик не надішле замовлення.

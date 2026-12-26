@@ -5,10 +5,10 @@ workers_dev = true
 # Адреси окремих версій вимкнено: версії до 23.12.2026 мали прямий доступ до бази і відповідали за своїми адресами
 preview_urls = false
 
-# Сайти, чиї сторінки можуть читати відповіді API (CORS): магазин, адмінка в CRM, localhost для розробки (будь-який порт).
+# Сайти, чиї сторінки можуть читати відповіді API (CORS): магазин, сайти на GitHub Pages (test-odiah), адмінка в CRM, localhost для розробки (будь-який порт).
 # Новий сайт або домен — дописати сюди через кому, без «/» у кінці, інакше його кошик не працюватиме
 [vars]
-PUBLIC_ORIGINS = "https://shop.be4huu.workers.dev,https://crm.be4huu.workers.dev,http://localhost"
+PUBLIC_ORIGINS = "https://shop.be4huu.workers.dev,https://bi4huu8.github.io,https://crm.be4huu.workers.dev,http://localhost"
 
 # Ліміт запитів: 5 POST за 60 с з однієї IP (замовлення і контакти разом)
 [[ratelimits]]
