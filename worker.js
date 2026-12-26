@@ -126,6 +126,8 @@ async function handleOrder(request, env) {
   if (!phone || phone.replace(/\D/g, "").length < 10) {
     return json({ error: "Вкажіть коректний телефон" }, 400, request);
   }
+  // Кошик для Нової Пошти питає прізвище окремо; решта надсилає лише name
+  const firstName = line(body.firstName, 120), lastName = line(body.lastName, 120);
   const messenger = line(body.messenger, 40);
   const messengerContact = line(body.messengerContact, 120);
   if (email && !EMAIL_RE.test(email)) return json({ error: "Некоректний email" }, 400, request);
@@ -194,9 +196,9 @@ async function handleOrder(request, env) {
 
   // Ціни, залишок, дубль за orderId, запис, сповіщення й журнал — справа CRM (Orders.place)
   const r = await env.CRM_ORDERS.place({
-    orderRef, name, phone, email,
+    orderRef, name, firstName, lastName, phone, email,
     city: (delivery && delivery.city) || null, branch: (delivery && delivery.branch) || null,
-    delivery: orderDelivery({ name, phone, email }, d),
+    delivery: orderDelivery({ name, firstName, lastName, phone, email }, d),
     payMethod, notes: dealNotes, consent, checkPrices: !!body.checkPrices, items,
   });
   return json(r.body, r.status, request);

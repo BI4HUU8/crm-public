@@ -148,3 +148,9 @@ test("пошук відділення: точний номер — першим,
 		assert.deepEqual(await list("Хрещатик"), ["3", "130", "30", "31"]);
 	} finally { network.net = saved; }
 });
+
+test("імʼя й прізвище окремо доходять до замовлення; без них — лише повне імʼя", async () => {
+	const saved = async (x) => { const { body } = await call("POST", "/api/public/order", { ...order, ...x }); return JSON.parse((await DB.prepare("SELECT delivery FROM deals WHERE id = ?").bind(body.deal_id).first()).delivery); };
+	assert.deepEqual(await saved({ name: "Анна Марія Коваль", firstName: "Анна  Марія", lastName: " Коваль" }), { name: "Анна Марія Коваль", firstName: "Анна Марія", lastName: "Коваль", phone: "0671234567" });
+	assert.deepEqual(await saved({}), { name: "Іван", phone: "0671234567" });
+});
