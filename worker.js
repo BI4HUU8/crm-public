@@ -238,7 +238,7 @@ async function handleContact(request, env) {
   const source = str(body.source, 300);
 
   const r = await env.CRM_ORDERS.message({
-    name, email, phone, subject,
+    name, firstName: line(body.firstName, 120), lastName: line(body.lastName, 120), email, phone, subject,
     notes: message + messengerNote,
     details: message + messengerNote + (source ? "\nДжерело: " + source : "") + "\nЗгода на обробку даних: " + consent,
   });
