@@ -126,7 +126,7 @@ async function handleOrder(request, env) {
   if (!phone || phone.replace(/\D/g, "").length < 10) {
     return json({ error: "Вкажіть коректний телефон" }, 400, request);
   }
-  // Кошик для Нової Пошти питає прізвище окремо; решта надсилає лише name
+  // Кошик питає прізвище окремо; давніше опублікований сайт надсилає лише name
   const firstName = line(body.firstName, 120), lastName = line(body.lastName, 120);
   const messenger = line(body.messenger, 40);
   const messengerContact = line(body.messengerContact, 120);
