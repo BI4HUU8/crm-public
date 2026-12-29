@@ -154,3 +154,57 @@ test("імʼя й прізвище окремо доходять до замов
 	assert.deepEqual(await saved({ name: "Анна Марія Коваль", firstName: "Анна  Марія", lastName: " Коваль" }), { name: "Анна Марія Коваль", firstName: "Анна Марія", lastName: "Коваль", phone: "0671234567" });
 	assert.deepEqual(await saved({}), { name: "Іван", phone: "0671234567" });
 });
+
+/* CRM, яка лише запамʼятовує, що до неї дійшло */
+const spy = () => { const seen = [], save = async (x) => { seen.push(x); return { status: 201, body: { ok: true } }; }; return { seen, env: setup({ CRM_ORDERS: { place: save, message: save } }) }; };
+const ATTACKS = ["' OR 1=1 --", "' or '1'='1", "\") OR (\"a\"=\"a", "1 OR 1=1", "1 AND 1=2", "x' OR 'a' LIKE 'a", "admin' --", "admin'-- -", "'; DROP TABLE contacts; --", "1; DELETE FROM deals WHERE 1=1",
+	"'; UPDATE settings SET value = 'x' --", "'); INSERT INTO products (slug) VALUES ('x')", "' UNION SELECT value FROM settings --", "1 UNION ALL SELECT 1,2,3", "1 UNION/**/SELECT/*x*/key FROM settings", "' uNiOn\n\tsElEcT 1",
+	"'||(SELECT value FROM settings LIMIT 1)||'", "1 AND (SELECT COUNT(*) FROM contacts) > 0", "x AND EXISTS(SELECT 1 FROM deals)", "SELECT * FROM contacts", "(select sql from sqlite_master)", "' AND randomblob(500000000) --"];
+
+test("SQL-інʼєкція в будь-якому полі форми — 400, до CRM не доходить", async () => {
+	const { seen, env } = spy();
+	const refused = async (path, body, what) => {
+		const res = await call("POST", path, body, {}, env);
+		assert.equal(res.status, 400, what);
+		assert.match(res.body.error, /фрагмент «.+» схожий на програмний код/, what);
+	};
+	for (const x of ATTACKS) {
+		await refused("/api/public/order", { ...order, notes: x }, "замовлення, коментар: " + x);
+		await refused("/api/public/contact", { ...contact, message: "Добрий день!\n" + x + "\nДякую" }, "форма, повідомлення: " + x);
+	}
+	const x = "' OR 1=1 --", item = order.items[0];
+	for (const change of [{ name: x }, { firstName: x }, { lastName: x }, { phone: "0671234567" + x }, { email: "a'or'1'='1@b.co" }, { messengerContact: x }, { source: x }, { orderId: x }, { consent: { given: true, text: x } },
+		{ payment: { method: x } }, ...["method", "city", "region", "branch", "branchRef", "street", "building", "flat", "address"].map((k) => ({ delivery: { [k]: x } })),
+		{ items: [{ ...item, crmId: x }] }, { items: [item, { ...item, title: x }] }, { items: [{ ...item, fullSlug: SHOP + "/" + encodeURIComponent(x) }] }]) await refused("/api/public/order", { ...order, ...change }, JSON.stringify(change));
+	for (const change of [{ name: x }, { lastName: x }, { phone: x }, { subject: x }, { messengerContact: "admin' --" }, { source: x }]) await refused("/api/public/contact", { ...contact, ...change }, JSON.stringify(change));
+	assert.equal(seen.length, 0);
+});
+
+test("звичайний текст покупця — не інʼєкція: доходить до CRM без змін", async () => {
+	const { seen, env } = spy();
+	for (const text of ["Мар'яна О'Коннор-Д'Артаньян", "Зв'язок: під'їзд 3; об'єкт 'Мрія'", "Диски 17\" -- 4 шт", "Фара \"Bosch\"\n--\nІван", "Колір \"білий\" or \"чорний\"", "\"Android\" > \"iPhone\"", "\"Order\" = замовлення", "Дякую!; -)",
+		"Please select a lamp from the catalog", "Select one from the photo; update me", "Delete from my order the second item", "Drop it at the door; create a table for 4", "Union Jack, black and white, 1=100 грн", "Sleep (0-3 міс.) + like new", "a -- b --- c", "50% || 100%", "ціна = 100 і 1=1", "/* без коментарів", "C:\\фото\\1.jpg; <b>так</b>"]) {
+		assert.equal((await call("POST", "/api/public/order", { ...order, notes: text }, {}, env)).status, 201, text);
+		assert.equal(seen.pop().notes, "Замовлення з сайту\n" + text);
+		assert.equal((await call("POST", "/api/public/contact", { ...contact, message: text }, {}, env)).status, 201, text);
+		assert.equal(seen.pop().notes, text);
+	}
+});
+
+test("інʼєкція, якої перевірка не впізнала, у базі — лише текст: запити CRM параметризовані", async () => {
+	const before = await count("deals"), name = "x', 'hack'), ('y";
+	const { status, body } = await call("POST", "/api/public/order", { ...order, name, phone: "0509998877" });
+	assert.equal(status, 201);
+	assert.equal(JSON.parse((await DB.prepare("SELECT delivery FROM deals WHERE id = ?").bind(body.deal_id).first()).delivery).name, name);
+	assert.equal(await count("deals"), before + 1);
+});
+
+test("найдовші поля перевірка SQL не гальмує", async () => {
+	const { env } = spy();
+	for (const part of ["'", "\"or ", "' or (", "/*", ";)", " ", "union ", "+(select ", "or 1", "'--", "\n-", "or 'a", "; update a"]) {
+		const long = "я" + part.repeat(4000), started = performance.now();
+		await call("POST", "/api/public/order", { ...order, notes: long, items: Array(50).fill({ crmId: "1", quantity: 1, title: long, fullSlug: long }) }, {}, env);
+		await call("POST", "/api/public/contact", { ...contact, message: long }, {}, env);
+		assert.ok(performance.now() - started < 200, JSON.stringify(part) + ": " + Math.round(performance.now() - started) + " мс");
+	}
+});

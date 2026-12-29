@@ -70,7 +70,64 @@ const DELIVERY_KEYS = ["method", "type", "city", "region", "cityRef", "branch", 
 function orderDelivery(buyer, d) {
   const out = { ...buyer };
   for (const k of DELIVERY_KEYS) out[k] = line(d && d[k], 200);
-  return JSON.stringify(Object.fromEntries(Object.entries(out).filter(([, v]) => v)));
+  return Object.fromEntries(Object.entries(out).filter(([, v]) => v));
+}
+
+/* ---------- SQL-інʼєкції у формах ----------
+   Базу захищає не це, а .bind() у кожному запиті CRM: текст із форми там завжди значення, а не код. Це другий шар:
+   спроба не доходить ні до бази, ні до сповіщень. Тому шукаємо лише будову інʼєкції, а не слова: «Мар'яна», «17" -- 4 шт»
+   чи «select a lamp from the catalog» мають проходити, бо зайва відмова — втрачене замовлення.
+   Пробіли перед перевіркою стиснуто до одного, а повтори обмежено: довгий текст не сповільнить воркер. */
+const SQL_ATTACKS = [
+  /\bunion(?:\s(?:all|distinct))?\s?\(?\s?select\b/i,                                             // UNION SELECT
+  /['"]\s?\)*\s?(?:or|and)\b\s?\(*\s?(?:not\s)?['"]?[\w.]*['"]?\s?(?:=|<|>|!=|like\s?['"(])/i,     // ' OR 1=1, ") or ("a"="a
+  /\b(?:or|and)\s\(*\d+\s?=\s?\(*\d/i,                                                          // 1 OR 1=1
+  /\b(?:or|and)\s?\(*(['"])[^'"\n]{0,40}\1\s?(?:=|<|>|!=|like\b)\s?['"]/i,                       // x OR 'a'='a
+  /['"]\s?\|\|\s?['"(\w]/,                                                                       // '||(…)||'
+  /(?:\b(?:or|and|not|exists|in|when|by)|[=<>|+])\s?\(+\s?select\b[^\n]{0,200}\bfrom\b/i,        // AND (SELECT … FROM …)
+  /\bselect\s\*\sfrom\b/i,
+  /\b(?:drop|alter|truncate|create)\s(?:table|database|index|trigger|view)\b/i,
+  /[;'")]\s?(?:delete\sfrom\s[\w"`.]{1,60}\s?(?:;|--|where\b|$)|(?:insert|replace)\sinto\s|update\s[\w"`.]{1,60}\sset\s|attach\sdatabase\b|pragma\s)/im,
+  /['";][ );]{0,6}--[ )-]*$/m,                                                                    // admin' --
+  /\b(?:sqlite_(?:master|schema|temp_master|temp_schema|sequence)|information_schema|xp_cmdshell|waitfor\sdelay)\b|\b(?:load_extension|randomblob|pg_sleep)\(/i,
+];
+
+// UNION/**/SELECT → UNION SELECT: коментарем SQL заміняють пробіл
+function withoutSqlComments(text) {
+  let out = "", at = 0;
+  for (;;) {
+    const from = text.indexOf("/*", at), to = from < 0 ? -1 : text.indexOf("*/", from + 2);
+    if (to < 0) return out + text.slice(at);
+    out += text.slice(at, from) + " ";
+    at = to + 2;
+  }
+}
+
+/* Перший фрагмент, схожий на SQL-інʼєкцію, серед усіх текстів data (з вкладеними), або null */
+function sqlAttack(data) {
+  if (data && typeof data === "object") {
+    for (const v of Object.values(data)) {
+      const found = sqlAttack(v);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (typeof data !== "string") return null;
+  const text = withoutSqlComments(data).replace(/\s+/g, (s) => s.includes("\n") ? "\n" : " ");
+  for (const re of SQL_ATTACKS) {
+    const m = re.exec(text);
+    if (m) return line(m[0], 60);
+  }
+  return null;
+}
+
+/* Відмова або null. Перевіряти те, що йде в CRM, а не тіло запиту: воно вже обрізане й розкодоване (slugTitle) — саме це ляже в базу.
+   Фрагмент показуємо: якщо це помилка, людина знатиме, що змінити. У логи — без тексту: там можуть бути її дані */
+function refuseSql(data, request) {
+  const found = sqlAttack(data);
+  if (!found) return null;
+  console.warn("crm-public: SQL-інʼєкція у формі", new URL(request.url).pathname);
+  return json({ error: "Не вдалося надіслати: фрагмент «" + found + "» схожий на програмний код. Змініть його у формі й спробуйте ще раз." }, 400, request);
 }
 
 /* Згода на обробку персональних даних: без неї нічого не зберігаємо. Повертає запис про згоду або null.
@@ -194,13 +251,17 @@ async function handleOrder(request, env) {
     .filter(Boolean)
     .join("\n");
 
-  // Ціни, залишок, дубль за orderId, запис, сповіщення й журнал — справа CRM (Orders.place)
-  const r = await env.CRM_ORDERS.place({
+  const order = {
     orderRef, name, firstName, lastName, phone, email,
     city: (delivery && delivery.city) || null, branch: (delivery && delivery.branch) || null,
     delivery: orderDelivery({ name, firstName, lastName, phone, email }, d),
     payMethod, notes: dealNotes, consent, checkPrices: !!body.checkPrices, items,
-  });
+  };
+  const refused = refuseSql(order, request);
+  if (refused) return refused;
+
+  // Ціни, залишок, дубль за orderId, запис, сповіщення й журнал — справа CRM (Orders.place)
+  const r = await env.CRM_ORDERS.place({ ...order, delivery: JSON.stringify(order.delivery) });
   return json(r.body, r.status, request);
 }
 
@@ -237,11 +298,15 @@ async function handleContact(request, env) {
   const subject = line(body.subject, 200) || "Повідомлення з сайту";
   const source = str(body.source, 300);
 
-  const r = await env.CRM_ORDERS.message({
+  const sent = {
     name, firstName: line(body.firstName, 120), lastName: line(body.lastName, 120), email, phone, subject,
     notes: message + messengerNote,
     details: message + messengerNote + (source ? "\nДжерело: " + source : "") + "\nЗгода на обробку даних: " + consent,
-  });
+  };
+  const refused = refuseSql(sent, request);
+  if (refused) return refused;
+
+  const r = await env.CRM_ORDERS.message(sent);
   return json(r.body, r.status, request);
 }
 
