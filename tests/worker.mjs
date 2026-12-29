@@ -22,7 +22,7 @@ await DB.prepare("INSERT INTO products (slug, name, price_minor, stock, track) V
 async function call(method, path, body, headers = {}, env = setup()) {
 	const res = await api.fetch(new Request("https://pub.test" + path, {
 		method, headers: { origin: SHOP, "cf-connecting-ip": "192.0.2.1", ...headers }, body: body && JSON.stringify(body),
-	}), env);
+	}), env, ctx);
 	await ctx.settle();
 	const text = await res.text();
 	return { status: res.status, headers: res.headers, body: text.startsWith("{") ? JSON.parse(text) : null };
@@ -156,17 +156,21 @@ test("імʼя й прізвище окремо доходять до замов
 });
 
 /* CRM, яка лише запамʼятовує, що до неї дійшло */
-const spy = () => { const seen = [], save = async (x) => { seen.push(x); return { status: 201, body: { ok: true } }; }; return { seen, env: setup({ CRM_ORDERS: { place: save, message: save } }) }; };
+const spy = () => {
+	const seen = [], attacks = [], save = async (x) => { seen.push(x); return { status: 201, body: { ok: true } }; };
+	return { seen, attacks, env: setup({ CRM_ORDERS: { place: save, message: save, attack: async (x) => { attacks.push(x); } } }) };
+};
 const ATTACKS = ["' OR 1=1 --", "' or '1'='1", "\") OR (\"a\"=\"a", "1 OR 1=1", "1 AND 1=2", "x' OR 'a' LIKE 'a", "admin' --", "admin'-- -", "'; DROP TABLE contacts; --", "1; DELETE FROM deals WHERE 1=1",
 	"'; UPDATE settings SET value = 'x' --", "'); INSERT INTO products (slug) VALUES ('x')", "' UNION SELECT value FROM settings --", "1 UNION ALL SELECT 1,2,3", "1 UNION/**/SELECT/*x*/key FROM settings", "' uNiOn\n\tsElEcT 1",
 	"'||(SELECT value FROM settings LIMIT 1)||'", "1 AND (SELECT COUNT(*) FROM contacts) > 0", "x AND EXISTS(SELECT 1 FROM deals)", "SELECT * FROM contacts", "(select sql from sqlite_master)", "' AND randomblob(500000000) --"];
 
 test("SQL-інʼєкція в будь-якому полі форми — 400, до CRM не доходить", async () => {
-	const { seen, env } = spy();
+	const { seen, attacks, env } = spy();
 	const refused = async (path, body, what) => {
 		const res = await call("POST", path, body, {}, env);
 		assert.equal(res.status, 400, what);
 		assert.match(res.body.error, /фрагмент «.+» схожий на програмний код/, what);
+		assert.deepEqual([attacks.length, attacks.pop()?.form], [1, path.split("/").pop()], "спробу записано рівно раз: " + what);
 	};
 	for (const x of ATTACKS) {
 		await refused("/api/public/order", { ...order, notes: x }, "замовлення, коментар: " + x);
@@ -181,7 +185,7 @@ test("SQL-інʼєкція в будь-якому полі форми — 400, �
 });
 
 test("звичайний текст покупця — не інʼєкція: доходить до CRM без змін", async () => {
-	const { seen, env } = spy();
+	const { seen, attacks, env } = spy();
 	for (const text of ["Мар'яна О'Коннор-Д'Артаньян", "Зв'язок: під'їзд 3; об'єкт 'Мрія'", "Диски 17\" -- 4 шт", "Фара \"Bosch\"\n--\nІван", "Колір \"білий\" or \"чорний\"", "\"Android\" > \"iPhone\"", "\"Order\" = замовлення", "Дякую!; -)",
 		"Please select a lamp from the catalog", "Select one from the photo; update me", "Delete from my order the second item", "Drop it at the door; create a table for 4", "Union Jack, black and white, 1=100 грн", "Sleep (0-3 міс.) + like new", "a -- b --- c", "50% || 100%", "ціна = 100 і 1=1", "/* без коментарів", "C:\\фото\\1.jpg; <b>так</b>"]) {
 		assert.equal((await call("POST", "/api/public/order", { ...order, notes: text }, {}, env)).status, 201, text);
@@ -189,6 +193,7 @@ test("звичайний текст покупця — не інʼєкція: д
 		assert.equal((await call("POST", "/api/public/contact", { ...contact, message: text }, {}, env)).status, 201, text);
 		assert.equal(seen.pop().notes, text);
 	}
+	assert.deepEqual(attacks, []);
 });
 
 test("інʼєкція, якої перевірка не впізнала, у базі — лише текст: запити CRM параметризовані", async () => {
@@ -207,4 +212,38 @@ test("найдовші поля перевірка SQL не гальмує", asy
 		await call("POST", "/api/public/contact", { ...contact, message: long }, {}, env);
 		assert.ok(performance.now() - started < 200, JSON.stringify(part) + ": " + Math.round(performance.now() - started) + " мс");
 	}
+});
+
+test("хто пробував зламати: IP, країна, провайдер і звідки — у CRM, полів форми там немає", async () => {
+	const { seen, attacks, env } = spy(), x = "' UNION SELECT 1 --";
+	const send = async (body, headers, cf) => {
+		const request = new Request("https://pub.test/api/public/order", { method: "POST", headers: { "cf-connecting-ip": "203.0.113.7", ...headers }, body: JSON.stringify(body) });
+		if (cf) request.cf = cf;
+		const res = await api.fetch(request, env, ctx);
+		await ctx.settle();
+		return res.status;
+	};
+	assert.equal(await send({ ...order, notes: x }, { origin: SHOP }, { country: "UA", asOrganization: "Kyivstar" }), 400);
+	assert.deepEqual(attacks.pop(), { form: "order", fragment: "UNION SELECT", ip: "203.0.113.7", country: "UA", provider: "Kyivstar", from: "зі сторінки shop.be4huu.workers.dev" });
+	assert.equal(await send({ ...order, notes: x }, { origin: "https://evil.example" }), 400);
+	assert.deepEqual(attacks.pop(), { form: "order", fragment: "UNION SELECT", ip: "203.0.113.7", country: undefined, provider: undefined, from: "не зі сторінки сайту" });
+	// Бот не ставить позначку згоди, пише куди завгодно й потрапляє в пастку — у журналі він усе одно є
+	for (const body of [{ phone: x }, { email: x }, { ...order, consent: null, name: x }, { ...order, website: x }, { items: [{ options: { size: x } }] }, [x]]) {
+		assert.equal(await send(body), 400, JSON.stringify(body));
+		assert.equal(attacks.pop()?.fragment, "UNION SELECT", JSON.stringify(body));
+	}
+	assert.equal(await send({ ...order, consent: null }), 400);
+	let deep = x;
+	for (let i = 0; i < 5000; i++) deep = [deep];
+	assert.equal(await send({ deep }), 400, "дуже глибоке тіло не ламає воркер");
+	assert.deepEqual([attacks.length, seen.length], [0, 0]);
+});
+
+test("спроба доходить до справжнього журналу CRM; збій запису відповіді не міняє", async () => {
+	const x = { ...contact, message: "'; DROP TABLE deals; --" };
+	assert.equal((await call("POST", "/api/public/contact", x)).status, 400);
+	const { actor, ip, action, entity, changes } = await DB.prepare("SELECT * FROM audit_log ORDER BY id DESC LIMIT 1").first();
+	assert.deepEqual([actor, ip, action, entity, JSON.parse(changes)], ["Сайт", "192.0.2.1", "attack", "form_contact", { from: [null, "зі сторінки shop.be4huu.workers.dev"], fragment: [null, "DROP TABLE"] }]);
+	const broken = setup({ CRM_ORDERS: { attack: async () => { throw new Error("CRM лежить"); } } });
+	assert.equal((await call("POST", "/api/public/contact", x, {}, broken)).status, 400);
 });

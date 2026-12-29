@@ -103,17 +103,19 @@ function withoutSqlComments(text) {
   }
 }
 
-/* Перший фрагмент, схожий на SQL-інʼєкцію, серед усіх текстів data (з вкладеними), або null */
-function sqlAttack(data) {
-  if (data && typeof data === "object") {
+/* Перший фрагмент, схожий на SQL-інʼєкцію, серед усіх текстів data (з вкладеними), або null.
+   left і depth — межі для тіла запиту, яке може бути будь-яким; усе, що йде в CRM, у них уміщується */
+function sqlAttack(data, left = { chars: 200000 }, depth = 0) {
+  if (data && typeof data === "object" && depth < 6) {
     for (const v of Object.values(data)) {
-      const found = sqlAttack(v);
+      const found = left.chars > 0 && sqlAttack(v, left, depth + 1);
       if (found) return found;
     }
     return null;
   }
   if (typeof data !== "string") return null;
-  const text = withoutSqlComments(data).replace(/\s+/g, (s) => s.includes("\n") ? "\n" : " ");
+  left.chars -= data.length;
+  const text = withoutSqlComments(data.slice(0, 10000)).replace(/\s+/g, (s) => s.includes("\n") ? "\n" : " ");
   for (const re of SQL_ATTACKS) {
     const m = re.exec(text);
     if (m) return line(m[0], 60);
@@ -121,12 +123,18 @@ function sqlAttack(data) {
   return null;
 }
 
-/* Відмова або null. Перевіряти те, що йде в CRM, а не тіло запиту: воно вже обрізане й розкодоване (slugTitle) — саме це ляже в базу.
-   Фрагмент показуємо: якщо це помилка, людина знатиме, що змінити. У логи — без тексту: там можуть бути її дані */
-function refuseSql(data, request) {
+/* Відмова або null. Кличеться двічі: з тілом запиту — на самому вході, бо спроба без згоди чи з кривим телефоном далі отримала б звичайну
+   відмову й не потрапила б у журнал; і з тим, що йде в CRM, — воно вже обрізане, складене й розкодоване (slugTitle), саме це ляже в базу.
+   Фрагмент показуємо: якщо це помилка, людина знатиме, що змінити. Хто це був — IP, країна й провайдер від Cloudflare — у журнал дій CRM
+   і Telegram (Orders.attack), без полів форми. Відповідь на це не чекає, і збій запису її не міняє */
+function refuseSql(data, form, request, env, ctx) {
   const found = sqlAttack(data);
   if (!found) return null;
-  console.warn("crm-public: SQL-інʼєкція у формі", new URL(request.url).pathname);
+  const cf = request.cf || {}, origin = request.headers.get("Origin");
+  ctx.waitUntil(env.CRM_ORDERS.attack({
+    form, fragment: found, ip: request.headers.get("cf-connecting-ip"), country: cf.country, provider: cf.asOrganization,
+    from: knownSite(origin) ? "зі сторінки " + new URL(origin).host : "не зі сторінки сайту", // так роблять програми: заголовок Origin ставить браузер
+  }).catch((err) => console.error("crm-public attack:", err && err.message)));
   return json({ error: "Не вдалося надіслати: фрагмент «" + found + "» схожий на програмний код. Змініть його у формі й спробуйте ще раз." }, 400, request);
 }
 
@@ -165,9 +173,11 @@ async function turnstileOk(token, request, env) {
 }
 
 /* ---------- POST /api/public/order ---------- */
-async function handleOrder(request, env) {
+async function handleOrder(request, env, ctx) {
   const body = await request.json().catch(() => null);
   if (!body) return json({ error: "Invalid JSON" }, 400, request);
+  const attack = refuseSql(body, "order", request, env, ctx);
+  if (attack) return attack;
   if (body.website) return json({ error: "Invalid request" }, 400, request);
   // TODO: повернути перед запуском — Turnstile для замовлень тимчасово вимкнено
   // if (!(await turnstileOk(body.turnstileToken, request, env))) {
@@ -257,7 +267,7 @@ async function handleOrder(request, env) {
     delivery: orderDelivery({ name, firstName, lastName, phone, email }, d),
     payMethod, notes: dealNotes, consent, checkPrices: !!body.checkPrices, items,
   };
-  const refused = refuseSql(order, request);
+  const refused = refuseSql(order, "order", request, env, ctx);
   if (refused) return refused;
 
   // Ціни, залишок, дубль за orderId, запис, сповіщення й журнал — справа CRM (Orders.place)
@@ -266,9 +276,11 @@ async function handleOrder(request, env) {
 }
 
 /* ---------- POST /api/public/contact ---------- */
-async function handleContact(request, env) {
+async function handleContact(request, env, ctx) {
   const body = await request.json().catch(() => null);
   if (!body) return json({ error: "Invalid JSON" }, 400, request);
+  const attack = refuseSql(body, "contact", request, env, ctx);
+  if (attack) return attack;
   // Той самий захист, що й у замовленні: honeypot і Turnstile
   if (body.website) return json({ error: "Invalid request" }, 400, request);
   // TODO: повернути перед запуском — Turnstile для форми зв'язку тимчасово вимкнено
@@ -303,7 +315,7 @@ async function handleContact(request, env) {
     notes: message + messengerNote,
     details: message + messengerNote + (source ? "\nДжерело: " + source : "") + "\nЗгода на обробку даних: " + consent,
   };
-  const refused = refuseSql(sent, request);
+  const refused = refuseSql(sent, "contact", request, env, ctx);
   if (refused) return refused;
 
   const r = await env.CRM_ORDERS.message(sent);
@@ -422,7 +434,7 @@ async function handleCatalog(request, env, url) {
 
 /* ---------- router ---------- */
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     /* Каталог складу: свій CORS, токен і ліміт (CATALOG_LIMIT) — ORDER_LIMIT його не зачіпає */
@@ -455,10 +467,10 @@ export default {
     try {
       if (url.pathname.startsWith(NP_PATH) && request.method === "GET") return await handleNp(request, env, url);
       if (url.pathname === "/api/public/order" && request.method === "POST") {
-        return await handleOrder(request, env);
+        return await handleOrder(request, env, ctx);
       }
       if (url.pathname === "/api/public/contact" && request.method === "POST") {
-        return await handleContact(request, env);
+        return await handleContact(request, env, ctx);
       }
       return json({ error: "Not found" }, 404, request);
     } catch (err) {
