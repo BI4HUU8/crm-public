@@ -172,9 +172,23 @@ async function turnstileOk(token, request, env) {
   }
 }
 
+/* Тіло форми: обʼєкт, null — не JSON, TOO_BIG — понад MAX_BODY. Зайвого не дочитуємо, навіть коли розмір не вказано */
+const MAX_BODY = 1e6, TOO_BIG = Symbol();
+async function readBody(request) {
+  if (Number(request.headers.get("content-length")) > MAX_BODY) return TOO_BIG;
+  if (!request.body) return null;
+  const reader = request.body.getReader(), parts = [];
+  for (let size = 0; ;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if ((size += value.length) > MAX_BODY) { await reader.cancel(); return TOO_BIG; }
+    parts.push(value);
+  }
+  try { return JSON.parse(await new Blob(parts).text()); } catch (e) { return null; }
+}
+
 /* ---------- POST /api/public/order ---------- */
-async function handleOrder(request, env, ctx) {
-  const body = await request.json().catch(() => null);
+async function handleOrder(request, env, ctx, body) {
   if (!body) return json({ error: "Invalid JSON" }, 400, request);
   const attack = refuseSql(body, "order", request, env, ctx);
   if (attack) return attack;
@@ -276,8 +290,7 @@ async function handleOrder(request, env, ctx) {
 }
 
 /* ---------- POST /api/public/contact ---------- */
-async function handleContact(request, env, ctx) {
-  const body = await request.json().catch(() => null);
+async function handleContact(request, env, ctx, body) {
   if (!body) return json({ error: "Invalid JSON" }, 400, request);
   const attack = refuseSql(body, "contact", request, env, ctx);
   if (attack) return attack;
@@ -466,11 +479,10 @@ export default {
 
     try {
       if (url.pathname.startsWith(NP_PATH) && request.method === "GET") return await handleNp(request, env, url);
-      if (url.pathname === "/api/public/order" && request.method === "POST") {
-        return await handleOrder(request, env, ctx);
-      }
-      if (url.pathname === "/api/public/contact" && request.method === "POST") {
-        return await handleContact(request, env, ctx);
+      const form = request.method === "POST" && { "/api/public/order": handleOrder, "/api/public/contact": handleContact }[url.pathname];
+      if (form) {
+        const body = await readBody(request);
+        return body === TOO_BIG ? json({ error: "Забагато даних у запиті" }, 413, request) : await form(request, env, ctx, body);
       }
       return json({ error: "Not found" }, 404, request);
     } catch (err) {

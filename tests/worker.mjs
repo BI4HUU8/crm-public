@@ -121,6 +121,18 @@ test("CORS: лише сайти зі списку, решті заголовка
 	vars.PUBLIC_ORIGINS = SHOP;
 });
 
+test("завеликий запит — 413 і нічого в базі; без вказаного розміру — теж", async () => {
+	const before = [await count("deals"), await count("activities")], big = "я".repeat(6e5);
+	for (const [path, body] of [["order", { ...order, notes: big }], ["contact", { ...contact, message: big }]]) {
+		const { status, body: said } = await call("POST", "/api/public/" + path, body);
+		assert.deepEqual([status, said.error], [413, "Забагато даних у запиті"]);
+		const stream = new Blob([JSON.stringify(body)]).stream();
+		assert.equal((await api.fetch(new Request("https://pub.test/api/public/" + path, { method: "POST", headers: { origin: SHOP }, body: stream, duplex: "half" }), setup(), ctx)).status, 413);
+	}
+	assert.deepEqual([await count("deals"), await count("activities")], before);
+	assert.equal((await call("POST", "/api/public/order")).status, 400, "порожній запит");
+});
+
 test("CRM не відповідає — 500 без подробиць", async () => {
 	const { status, body } = await call("POST", "/api/public/order", order, {}, setup({ CRM_ORDERS: { place: async () => { throw new Error("D1_ERROR: таємниця"); } } }));
 	assert.deepEqual([status, body], [500, { error: "Помилка сервера, спробуйте пізніше" }]);
@@ -208,7 +220,8 @@ test("найдовші поля перевірка SQL не гальмує", asy
 	const { env } = spy();
 	for (const part of ["'", "\"or ", "' or (", "/*", ";)", " ", "union ", "+(select ", "or 1", "'--", "\n-", "or 'a", "; update a"]) {
 		const long = "я" + part.repeat(4000), started = performance.now();
-		await call("POST", "/api/public/order", { ...order, notes: long, items: Array(50).fill({ crmId: "1", quantity: 1, title: long, fullSlug: long }) }, {}, env);
+		const { status } = await call("POST", "/api/public/order", { ...order, notes: long, items: Array(10).fill({ crmId: "1", quantity: 1, title: long, fullSlug: long }) }, {}, env);
+		assert.notEqual(status, 413, "довге дійшло до перевірки");
 		await call("POST", "/api/public/contact", { ...contact, message: long }, {}, env);
 		assert.ok(performance.now() - started < 200, JSON.stringify(part) + ": " + Math.round(performance.now() - started) + " мс");
 	}
