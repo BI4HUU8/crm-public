@@ -161,10 +161,10 @@ test("пошук відділення: точний номер — першим,
 	} finally { network.net = saved; }
 });
 
-test("відділення міста, повного поштоматів: видно всі, за номером, а поштомати — окремо", async () => {
+test("відділення міста, повного поштоматів: видно всі, за номером, без складів для продавців, а поштомати — окремо", async () => {
 	const saved = network.net, POST = "841339c7-591a-42e2-8233-7a0a00f0ed6f", CARGO = "9a68df70-0267-42a8-bb5c-37f427e36ee4", BOX = "f9316480-5f2d-425d-bc2c-ac7cd29decf0";
 	const point = (type, category, n) => ({ type, Ref: "r" + n, Number: String(n), Description: "№" + n, CategoryOfWarehouse: category, WarehouseStatus: "Working" });
-	const points = [point(CARGO, "Branch", 1), point(POST, "Branch", 3), ...Array.from({ length: 60 }, (_, i) => point(BOX, "Postomat", 100 + i)), point(CARGO, "Branch", 700), point(POST, "DropOff", 50080)];
+	const points = [point(CARGO, "Branch", 1), point(POST, "Branch", 3), ...Array.from({ length: 60 }, (_, i) => point(BOX, "Postomat", 100 + i)), point(CARGO, "Branch", 700), point(CARGO, "Fulfillment", 2), point(CARGO, "OtherOperating", 4), point(POST, "DropOff", 50080)];
 	network.net = (url, init) => { const { TypeOfWarehouseRef: type } = JSON.parse(init.body).methodProperties; return Response.json({ success: true, data: points.filter((w) => !type || w.type === type).slice(0, 50) }); };
 	const list = async (kind) => (await call("GET", "/api/public/np/warehouses?city=8d5a980d-391c-11dd-90d9-001a92567626&q=&kind=" + kind)).body.items.map((x) => x.number);
 	try {

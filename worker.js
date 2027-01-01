@@ -343,6 +343,7 @@ const NP_TYPES = { // типи точок у довіднику НП: серед
   postomat: ["f9316480-5f2d-425d-bc2c-ac7cd29decf0"],
   branch: ["841339c7-591a-42e2-8233-7a0a00f0ed6f", "9a68df70-0267-42a8-bb5c-37f427e36ee4"], // поштові разом із пунктами; вантажні
 };
+const NP_CLOSED = ["Fulfillment", "OtherOperating"]; // склади для продавців і чужих фірм серед вантажних: посилку там не видають, а довідник цього не каже
 const REF_RE = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 async function npDirectory(calledMethod, methodProperties) {
@@ -383,7 +384,7 @@ async function handleNp(request, env, url) {
         CityRef: city, FindByString: q, Limit: "50", Page: "1", TypeOfWarehouseRef: type,
       })));
       items = found.flat()
-        .filter((w) => (w.CategoryOfWarehouse === "Postomat") === postomat && (!w.WarehouseStatus || w.WarehouseStatus === "Working"))
+        .filter((w) => (w.CategoryOfWarehouse === "Postomat") === postomat && !NP_CLOSED.includes(w.CategoryOfWarehouse) && (!w.WarehouseStatus || w.WarehouseStatus === "Working"))
         .map((w) => ({ ref: w.Ref, name: w.Description || "", number: w.Number || "" }))
         .sort((a, b) => (b.number === q) - (a.number === q) || a.number - b.number); // «30» — спершу №30: Enter у кошику бере перший рядок; далі — за номером, як і в Нової Пошти
     } else if (action === "streets") {
