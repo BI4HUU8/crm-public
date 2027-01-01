@@ -339,7 +339,10 @@ async function handleContact(request, env, ctx, body) {
    cities?q=…; warehouses?city=<ref>&kind=branch|postomat&q=…; streets?city=<ref>&q=… → { items: [...] }
    Це відкриті довідники НП: ключ API не потрібен, тож токен магазину тут не використовується. */
 const NP_PATH = "/api/public/np/";
-const NP_POSTOMAT = "f9316480-5f2d-425d-bc2c-ac7cd29decf0"; // тип «Поштомат» у довіднику НП
+const NP_TYPES = { // типи точок у довіднику НП: серед перших 50 точок міста без типу потрібних може не бути. Те саме — у CRM (npWarehouses)
+  postomat: ["f9316480-5f2d-425d-bc2c-ac7cd29decf0"],
+  branch: ["841339c7-591a-42e2-8233-7a0a00f0ed6f", "9a68df70-0267-42a8-bb5c-37f427e36ee4"], // поштові разом із пунктами; вантажні
+};
 const REF_RE = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 async function npDirectory(calledMethod, methodProperties) {
@@ -376,13 +379,13 @@ async function handleNp(request, env, url) {
       }));
     } else if (action === "warehouses") {
       const postomat = url.searchParams.get("kind") === "postomat";
-      const found = await npDirectory("getWarehouses", {
-        CityRef: city, FindByString: q, Limit: "50", Page: "1", ...(postomat ? { TypeOfWarehouseRef: NP_POSTOMAT } : {}),
-      });
-      items = found
+      const found = await Promise.all(NP_TYPES[postomat ? "postomat" : "branch"].map((type) => npDirectory("getWarehouses", {
+        CityRef: city, FindByString: q, Limit: "50", Page: "1", TypeOfWarehouseRef: type,
+      })));
+      items = found.flat()
         .filter((w) => (w.CategoryOfWarehouse === "Postomat") === postomat && (!w.WarehouseStatus || w.WarehouseStatus === "Working"))
         .map((w) => ({ ref: w.Ref, name: w.Description || "", number: w.Number || "" }))
-        .sort((a, b) => (b.number === q) - (a.number === q)); // «30» — спершу №30: Enter у кошику бере перший рядок
+        .sort((a, b) => (b.number === q) - (a.number === q) || a.number - b.number); // «30» — спершу №30: Enter у кошику бере перший рядок; далі — за номером, як і в Нової Пошти
     } else if (action === "streets") {
       const found = q.length < 2 ? [] : await npDirectory("getStreet", { CityRef: city, FindByString: q, Limit: "20", Page: "1" });
       items = found.map((x) => ({ ref: x.Ref, name: [x.StreetsType, x.Description].filter(Boolean).join(" ") }));

@@ -153,11 +153,24 @@ test("до CRM іде лише /webhook/*", async () => {
 
 test("пошук відділення: точний номер — першим, решта — у порядку Нової Пошти", async () => {
 	const saved = network.net, branch = (n, extra) => ({ Ref: "r" + n, Number: n, Description: "Відділення №" + n, CategoryOfWarehouse: "Branch", WarehouseStatus: "Working", ...extra });
-	network.net = () => Response.json({ success: true, data: [branch("3"), branch("130"), branch("30"), branch("31"), branch("300", { WarehouseStatus: "Closed" }), branch("3000", { CategoryOfWarehouse: "Postomat" })] });
+	network.net = (url, init) => Response.json({ success: true, data: JSON.parse(init.body).methodProperties.TypeOfWarehouseRef === "9a68df70-0267-42a8-bb5c-37f427e36ee4" ? [] : [branch("3"), branch("30"), branch("31"), branch("130"), branch("300", { WarehouseStatus: "Closed" }), branch("3000", { CategoryOfWarehouse: "Postomat" })] });
 	const list = async (q) => (await call("GET", "/api/public/np/warehouses?city=8d5a980d-391c-11dd-90d9-001a92567626&kind=branch&q=" + encodeURIComponent(q))).body.items.map((x) => x.number);
 	try {
-		assert.deepEqual(await list("30"), ["30", "3", "130", "31"]);
-		assert.deepEqual(await list("Хрещатик"), ["3", "130", "30", "31"]);
+		assert.deepEqual(await list("30"), ["30", "3", "31", "130"]);
+		assert.deepEqual(await list("Хрещатик"), ["3", "30", "31", "130"]);
+	} finally { network.net = saved; }
+});
+
+test("відділення міста, повного поштоматів: видно всі, за номером, а поштомати — окремо", async () => {
+	const saved = network.net, POST = "841339c7-591a-42e2-8233-7a0a00f0ed6f", CARGO = "9a68df70-0267-42a8-bb5c-37f427e36ee4", BOX = "f9316480-5f2d-425d-bc2c-ac7cd29decf0";
+	const point = (type, category, n) => ({ type, Ref: "r" + n, Number: String(n), Description: "№" + n, CategoryOfWarehouse: category, WarehouseStatus: "Working" });
+	const points = [point(CARGO, "Branch", 1), point(POST, "Branch", 3), ...Array.from({ length: 60 }, (_, i) => point(BOX, "Postomat", 100 + i)), point(CARGO, "Branch", 700), point(POST, "DropOff", 50080)];
+	network.net = (url, init) => { const { TypeOfWarehouseRef: type } = JSON.parse(init.body).methodProperties; return Response.json({ success: true, data: points.filter((w) => !type || w.type === type).slice(0, 50) }); };
+	const list = async (kind) => (await call("GET", "/api/public/np/warehouses?city=8d5a980d-391c-11dd-90d9-001a92567626&q=&kind=" + kind)).body.items.map((x) => x.number);
+	try {
+		assert.deepEqual(await list("branch"), ["1", "3", "700", "50080"]);
+		const boxes = await list("postomat");
+		assert.deepEqual([boxes.length, boxes[0]], [50, "100"]);
 	} finally { network.net = saved; }
 });
 
